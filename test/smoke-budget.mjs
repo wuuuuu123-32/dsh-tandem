@@ -215,3 +215,46 @@ test('只退最后一条 pending，不误删前一轮已结算的记录', () => 
   assert.equal(rounds.length, 1, '只剩第一轮那条');
   assert.deepEqual(rounds[0].verdicts, ['pass']);
 });
+
+// ───────────────────────────────────────────────────────────────────────────
+// 2026-12-08 加（并发）：认领凭证 `at`。
+// 只按「最后一个 pending」定位在并发下会认错人 —— 实测：
+// A 认领 → B 认领 → A 失败退款，删掉的是 B 的 pending、留下 A 的，归属整个错位。
+// ───────────────────────────────────────────────────────────────────────────
+
+test('并发：A 退款只撤 A 那一格，B 的 pending 原样保留', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  const a = claimRound(dir, key, { maxRounds: 3 });
+  const b = claimRound(dir, key, { maxRounds: 3 });
+  assert.ok(a.at && b.at, 'claimRound 必须回传认领凭证 at');
+  assert.notEqual(a.at, b.at);
+
+  const item = recordRound(dir, key, { ok: false, verdicts: [], ms: 673, at: a.at });
+  assert.equal(item.refunded, true);
+  const rounds = readBudget(dir).keys[key].rounds;
+  assert.equal(rounds.length, 1, '只撤掉 A 那一条');
+  assert.equal(rounds[0].at, b.at, '留下来的必须是 B 的认领，不是 A 的');
+  assert.equal(rounds[0].pending, true, 'B 还没结算，仍是 pending');
+});
+
+test('传了 at 但账本里找不到：不退、也不误删别人的 pending', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  const a = claimRound(dir, key, { maxRounds: 3 });
+  const b = claimRound(dir, key, { maxRounds: 3 });
+  const item = recordRound(dir, key, { ok: false, verdicts: [], ms: 100, at: '1999-01-01T00:00:00.000Z' });
+  assert.equal(item.refunded, undefined, '不是我留的就不退');
+  const rounds = readBudget(dir).keys[key].rounds;
+  assert.equal(rounds.length, 3, '结果作为新账追加，原来两条 pending 不动');
+  assert.ok(rounds.some(r => r.at === a.at) && rounds.some(r => r.at === b.at));
+});
+
+test('不传 at 的旧调用方仍按「最后一个 pending」工作', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  claimRound(dir, key, { maxRounds: 2 });
+  const item = recordRound(dir, key, { ok: false, verdicts: [], ms: 50 });
+  assert.equal(item.refunded, true);
+  assert.equal(readBudget(dir).keys[key], undefined);
+});

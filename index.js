@@ -1118,7 +1118,7 @@ export function apply(ctx, pluginConfig = {}) {
           // 签发前用它核对「注入的字节」与「此刻磁盘上的字节」（第 16 轮会审 portdan）。
           materialItems,
         });
-        const parRound = recordRound(cfg.stateDir, budgetKey, { ok: par.ok, verdicts: par.verdicts || [], reviewId: par.reviewId, ms: par.ms });
+        const parRound = recordRound(cfg.stateDir, budgetKey, { ok: par.ok, verdicts: par.verdicts || [], reviewId: par.reviewId, ms: par.ms, at: budget.at });
         // 返工轮记账：并行分支的 verdicts 是 [{judge, verdict}] 形状，recordRework 会拆出 verdict。
         const parRework = recordRework(cfg.stateDir, reworkClaim, { ok: par.ok, verdicts: reworkVerdicts(par.verdicts), ms: par.ms });
         return {
@@ -1172,7 +1172,7 @@ export function apply(ctx, pluginConfig = {}) {
           };
         });
         const bothOk = dual.every(d => d && d.ok);
-        const dualRound = recordRound(cfg.stateDir, budgetKey, { ok: dual.some(d => d && d.ok), ms: Math.max(0, ...dual.map(d => d.ms)) });
+        const dualRound = recordRound(cfg.stateDir, budgetKey, { ok: dual.some(d => d && d.ok), ms: Math.max(0, ...dual.map(d => d.ms)), at: budget.at });
         // dual 下没有统一 verdict（两份独立意见），但「两家都失败」本身就是明确的返工信号；
         // 传 fail 让下一轮算返工 —— 否则 dual 模式会成为不计数的免费通道。
         const dualRework = recordRework(cfg.stateDir, reworkClaim, {
@@ -1230,6 +1230,7 @@ export function apply(ctx, pluginConfig = {}) {
         verdicts: res.verdicts || (res.verdict ? [res.verdict] : []),
         reviewId: res.reviewId,
         ms: res.ms,
+        at: budget.at,
       });
       // 返工轮记账（单路分支）。
       // ❗上游整体失败（ok:false 且一个判定都没有）时 recordRework 会把这次认领**撤销**、
