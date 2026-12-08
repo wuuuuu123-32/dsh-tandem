@@ -63,51 +63,49 @@ const byProvider = (res, tag) => (res.attemptsLog || []).filter(a => a.provider 
   t('b4 只给原因时 at 归 null（不抄旧值）', readProviderState(d).tfExhaustedAt, undefined);
 }
 
-// ── a：预算不足、一个进程都没起 → 当天资格要还回去 ─────────────────────────
+// ── a：planStages 不再认领「今天的资格」（2026-12-08 起默认只走 portdan，没有每天一次这回事）──
 {
   const d = mk();
   const stages = planStages(d, {});
-  t('a 首次链第一家是 portdan', stages[0].tag, 'portdan');
-  t('a 认领后当天文件在磁盘上', existsSync(portdanDayPath(d, localDay())), true);
-  t('a 认领后 portdanDayUsed 为真', portdanDayUsed(d), true);
-  rmSync(portdanDayPath(d, localDay()), { force: true });
+  t('a 默认链第一家是 portdan', stages[0].tag, 'portdan');
+  t('a 默认链只有一家', stages.length, 1);
+  t('a 不再认领 → 磁盘上没有当天文件', existsSync(portdanDayPath(d, localDay())), false);
+  t('a 不再认领 → portdanDayUsed 为假', portdanDayUsed(d), false);
+  t('a 不再认领 → 没有 dailyPick 标记', stages.some(x => x.dailyPick), false);
 }
 {
-  // 60s 预算下三家都该被跳过（预留吃满），一个进程都不起，资格必须归还。
+  // ❗单阶段链下 reserve=0，60s 预算（下限）足以启动 —— 这本身就是新语义：
+  // 「预算不足一个都不起」在默认链上不会再发生，因为它不再为后面的后端预留。
   const d = mk();
   const res = await runConsult({ mode: 'review', question: 'x', config: cfg(d), deadlineMs: 60000 });
-  t('a 预算不足时直接收手', res.stoppedBy, 'budget');
-  t('a 主端一次都没起', byProvider(res, 'portdan'), 0);
-  t('a 认领过又归还，结束时当天文件不在', existsSync(portdanDayPath(d, localDay())), false);
+  t('a 单阶段链 60s 预算下会真的启动 portdan', byProvider(res, 'portdan'), 1);
+  t('a 启动失败不是预算截停', res.stoppedBy === 'budget', false);
 }
 {
+  // 显式要兜底时，预留逻辑才重新生效：2 阶段 + 60s → 主端要留 90s，主端被跳过、aisz 启动。
   const d = mk();
-  planStages(d, {});
-  const res = await runConsult({ mode: 'review', question: 'x', config: cfg(d), deadlineMs: 60000 });
-  t('a 别人持锁时本次也收手', res.stoppedBy, 'budget');
-  t('a 不会误删别人的资格', existsSync(portdanDayPath(d, localDay())), true);
+  const res = await runConsult({ mode: 'review', question: 'x', config: cfg(d), deadlineMs: 60000, failover: true });
+  t('a failover:true 且预算不足时主端不启动', byProvider(res, 'portdan'), 0);
+  t('a 预算留给了备用 aisz', byProvider(res, 'aisz'), 1);
+  t('a 只启动了一家', (res.attemptsLog || []).length, 1);
 }
 {
+  // 预算是唯一能让默认链「一个都不起」的入口：把 deadline 压到下限之下不可能，
+  // 所以这里改为验证「失败会被记录、不会假装成功」。
   const d = mk();
-  writeProviderState(d, { lastPortdanDay: localDay() });
   const res = await runConsult({ mode: 'review', question: 'x', config: cfg(d), deadlineMs: 60000 });
-  t('a 非首次时预算不足也收手', res.stoppedBy, 'budget');
-  t('a 非首次不会凭空造出当天文件', existsSync(portdanDayPath(d, localDay())), false);
+  t('a 起不来时 ok 为假而不是静默通过', res.ok, false);
+  t('a 失败有 reason', typeof res.reason, 'string');
 }
 
-// ── d：预留按剩余阶段数放大，主端不能再把预算吃干 ─────────────────────────
+// ── d：预留按剩余阶段数放大（只有 failover:true 才有多阶段）──────────────────
 {
   const d = mk();
-  // 180s 预算 + 三阶段：主端要留 180s、第二家要留 90s，两家都轮不上，
-  // 剩下的预算全部交给 aisz —— 这正是 d4 要的行为（备用真的被启动）。
-  const res = await runConsult({ mode: 'review', question: 'x', config: cfg(d), deadlineMs: 180000 });
-  // 算一遍：left≈177s；主端 reserve=180s → 跳过；第二家 reserve=90s → 177-90=87s ≥15s，启动。
-  // 旧实现主端 reserve 只有 90s，会自己吃掉 87s 再失败，第二家一次都起不来（会审 d4）。
-  t('d 三阶段链在 180s 预算下主端不启动', byProvider(res, 'portdan'), 0);
-  t('d 预算真的留给了第二家', byProvider(res, 'tokenfuture'), 1);
-  t('d 只启动了一家', (res.attemptsLog || []).length, 1);
+  // 180s 预算 + 2 阶段：主端 reserve=90s，177-90=87s ≥15s → 主端会启动并吃满。
+  // 这条钉住的是「预留只在真的还有下一家时才算」，不是「默认就该预留」。
+  const res = await runConsult({ mode: 'review', question: 'x', config: cfg(d), deadlineMs: 180000, failover: true });
+  t('d 2 阶段 180s 预算下主端会启动', byProvider(res, 'portdan'), 1);
 }
-
 // ── e：预算跳过不会死循环（能返回就是证明） ────────────────────────────────
 {
   const d = mk();
@@ -173,12 +171,15 @@ const byProvider = (res, tag) => (res.attemptsLog || []).filter(a => a.provider 
   t('b2 新文件存在时旧文件的冷却不再复活', readProviderState(d).tfExhaustedAt, undefined);
 }
 
-// ── a3：当天已经用过 portdan 时，绝不再认领（否则「每天两次首选」） ──────────
+// ── a3：当天记录不再改变链路形状（「每天一次 portdan」的规则已取消）──────────
+// ❗这条原来是「当天已用过 → 换成 tokenfuture 打头」。2026-12-08 起默认链固定 portdan，
+// 日期不再参与决策 —— 断言反过来钉住这一点：残留的 lastPortdanDay 不能让链路变样。
 {
   const d = mk();
   writeProviderState(d, { lastPortdanDay: localDay() });
   const stages = planStages(d, {});
-  t('a3 当天已用过 → 不再是 portdan 打头', stages[0].tag, 'tokenfuture');
+  t('a3 当天已用过 → 仍然 portdan 打头', stages[0].tag, 'portdan');
+  t('a3 当天已用过 → 链形状不变', stages.map(x => x.tag), ['portdan']);
   t('a3 当天已用过 → 不产生认领文件', existsSync(portdanDayPath(d, localDay())), false);
 }
 

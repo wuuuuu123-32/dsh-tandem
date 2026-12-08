@@ -1,7 +1,8 @@
 // 验证「默认只问一家 GPT」这条改动的实际行为（不依赖 DSH 进程，直接 import 源码）。
 // 为什么要有这个脚本：插件是 link: 装的，DSH 进程在 16:18 启动、代码 18:47 才改，
 // 内存里跑的还是旧代码。只看源码说「改好了」不算证据，得让它自己跑一遍。
-import { DEFAULT_JUDGES, CONSULT_PROVIDERS, vendorCount } from '../lib/consult.js';
+import os from 'node:os';
+import { DEFAULT_JUDGES, CONSULT_PROVIDERS, vendorCount, planStages } from '../lib/consult.js';
 import { dualJudgeError } from '../lib/budget.js';
 
 const ok = [];
@@ -93,10 +94,15 @@ check('requireDual=true 时两家放行', dualJudgeError(['portdan', 'quna-sonne
 // ④ 并行的厂商校验没被破坏
 check('显式双跑仍是 2 家厂商', vendorCount(['portdan', 'quna-sonnet']) >= 2);
 
-// ③ 默认「走链」不等于「换厂商」—— 会审 portdan 反例 2 要的就是这个语义。
-// 不传 judges 时不钉 provider，理论上可能落到链上任意一家；只要链上全是 GPT 系，
-// 「默认只问 GPT」这句话就是真的。哪天有人把 claude 加进链，这条立刻变红。
-const CHAIN_NAMES = ['portdan', 'tokenfuture', 'aisz'];
+// ③ 默认链上全是 GPT 系 —— 会审 portdan 反例 2 要的就是这个语义。
+// ❗2026-12-08 改动后不能再写死数组：写死的 ['portdan','tokenfuture','aisz'] 在链变短之后
+// 仍然是「三家全是 openai 系」，断言照样绿 —— 假绿、而且它本身变成了一句错误文档。
+// 改为从 planStages 真的取一次，链变了这里跟着变；哪天有人把 claude 加进链，立刻红。
+const CHAIN_NAMES = [...new Set([
+  ...planStages(os.tmpdir()).map(x => x.tag),
+  ...planStages(os.tmpdir(), { failover: true }).map(x => x.tag),
+])];
+check('默认链非空', CHAIN_NAMES.length > 0, CHAIN_NAMES.join(','));
 check('默认链上全是 openai 系（没有把这个默认悄悄甩给 Claude）',
   CHAIN_NAMES.every(n => CONSULT_PROVIDERS[n] && CONSULT_PROVIDERS[n].vendor === 'openai'),
   CHAIN_NAMES.map(n => CONSULT_PROVIDERS[n]?.vendor + '/' + CONSULT_PROVIDERS[n]?.model).join(', '));

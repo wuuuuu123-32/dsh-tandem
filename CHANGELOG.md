@@ -1,5 +1,51 @@
 # 变更记录
 
+## 0.9.6 — 2026-12-08
+
+### 默认会审链路只走 portdan：把一条永远不会成功的分支从默认路径上摘掉
+
+用户原话（2026-12-08）：
+
+> 「以后默认 gpt 会审走 portdan 渠道，不再用别的」
+
+#### 改了什么
+
+`lib/consult.js` 的 `planStages()` 整个重写。旧实现是「按今天是不是第一次」分支：
+
+| 情形 | 旧 | 新 |
+|---|---|---|
+| 默认 | 当天首次 `portdan → tokenfuture → aisz`；其余 `tokenfuture → portdan → aisz` | **`portdan` × 2** |
+| `failover:true` | 同默认 | `portdan` × 2 → `aisz` × 1 |
+| `provider:'portdan'` | 单家 | 与默认同形 |
+| `provider:'portdan'` + `failover:true` | `portdan` × 2 → `aisz` × 1 | 同左（**与不传 provider + `failover:true` 同形**） |
+| `failover:false` | `portdan` 单家 | 与默认完全一致（三态塌成两态） |
+
+#### 为什么：那条分支在本机从来没成功过
+
+凭据文件 `~/.dsh/.credentials.yaml` 的 `refs` 段里**没有** `TOKENFUTURE_API_KEY`。默认链一旦走到它必然 `missing_env`，白白吃掉一次尝试和一段预算。2026-12-07 与 12-08 的两次会审就是这么失败的（`consult-history.jsonl` 里 `reason: "missing_env"`，`provider: "tokenfuture"`，`ms: 1035`）。
+
+#### 一并删掉的死代码
+
+`runConsult()` 里三处 `if (stage.dailyPick)`（预算不足分支、`last.notStarted` 分支、启动后标记分支）与 `let dailyPickUsed`。`claimPortdanDay` / `portdanDayUsed` / `releasePortdanDay` / `markPortdanStarted` / `prunePortdanDays` **函数本身保留**（历史兼容，函数级测试 a2/a4 仍覆盖）。
+
+#### 代价（写清楚，不是漏配）
+
+- **全部按量计费**：没有免费额度兜底了。portdan 的 key 失效时会审直接失败，不会自动滑到别的后端。
+- **额度风险更尖锐**：`lib/rework.js` 的规则是「判定是 fail 还是 pass 都算已用」，同 phase 再认领直接 `phase-used`，额度不退。改之前 5 次尝试才失败，现在 2 次就失败 —— 上游抖动一次就吃掉本轮那道会审额度。
+
+#### 测试
+
+- `test/consult-chain.mjs` 整个重写（30 断言）：默认单家、`failover:true` 补 aisz、pin 与不 pin 同形、tf 冷却不影响默认链、跨天/当天已用过都不改变链形状、默认链不含 tokenfuture / 不含 aisz、每家都有 `envKey`。
+- `test/chain-state.mjs`（42 断言）：a 组改为「不再认领」+「单阶段链 60s 预算下会真的启动」+「`failover:true` 且预算不足时主端不启动、备用启动」；d 组改为「2 阶段 180s 预算下主端会启动」；a3 组断言反转（残留 `lastPortdanDay` 不能让链路变样）。
+- `test/failover-edge.mjs`：E1 期望 `attempts:5 → 2`、`failoverFrom:'portdan' → null`；新增 E2b（`failover:true` → `attempts:3`）。
+- `test/verify-single-judge.mjs`：删掉写死的 `CHAIN_NAMES = ['portdan','tokenfuture','aisz']`，改为从 `planStages` 真取。写死数组在链变短后仍「三家全是 openai 系」照样绿 —— 假绿，而且它本身变成了一句错误文档。
+- `test/smoke-parallel.mjs`：两处 `'./lib/consult.js'` → `'../lib/consult.js'`（原来一跑就 `ERR_MODULE_NOT_FOUND`）。
+
+`npm test` 全套：**exit 0**，58 个断言组全过。
+
+#### 状态文件
+
+`<stateDir>` 里的 `portdan-used-2026-12-0X.json` 现在没有任何作用，删不删都不影响。`prunePortdanDays` 只在 `claimPortdanDay` 内部调用，不再 claim 之后这些文件不会被自动清掉。`tandem_status` 的 `consultChain` 里新增 `defaultOrder` / `failoverOrder` / `nextPick`（常量 `'portdan'`）与 `legacyFieldsNote`，旧的 `lastPortdanDay` / `usedPortdanToday` 保留但只作展示。
 ## 0.9.5 — 2026-11-25
 
 ### `turn` 那一端从来没通过：整个会话共用 `#t0`，额度锁死

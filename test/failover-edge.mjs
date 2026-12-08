@@ -35,10 +35,14 @@ const brief = (tag, r, expect) => {
 
 const out = [];
 try {
-  // E1：默认（不指定 provider、failover 默认开）→ 当天首次那条链：portdan 两次 + tokenfuture 两次 + aisz 一次
-  out.push(brief('E1_default_chain', await runConsult({ mode: 'review', question: Q, config: cfg }), { attempts: 5, failoverFrom: 'portdan', ok: false }));
-  // E2：failover:false → 不许碰备用
+  // E1：默认（不指定 provider、不传 failover）→ 只问 portdan 两次，不换后端
+  // ❗2026-12-08 用户改口径：「以后默认 gpt 会审走 portdan 渠道，不再用别的」。
+  // 原来是 portdan×2 + tokenfuture×2 + aisz×1 = 5 次，现在固定 2 次且 failoverFrom 为 null。
+  out.push(brief('E1_default_chain', await runConsult({ mode: 'review', question: Q, config: cfg }), { attempts: 2, failoverFrom: null, ok: false }));
+  // E2：failover:false → 与默认完全一致（三态塌成两态）
   out.push(brief('E2_failover_off', await runConsult({ mode: 'review', question: Q, config: cfg, failover: false }), { attempts: 2, failoverFrom: null, ok: false }));
+  // E2b：failover:true → 默认链补一次 aisz
+  out.push(brief('E2b_failover_on', await runConsult({ mode: 'review', question: Q, config: cfg, failover: true }), { attempts: 3, failoverFrom: 'portdan', ok: false }));
   // E3：显式 provider 视为钉死
   out.push(brief('E3_pinned', await runConsult({ mode: 'review', question: Q, config: cfg, provider: 'portdan' }), { attempts: 2, failoverFrom: null, ok: false }));
   // E4：显式 provider + failover:true → 说明里承诺的「强制打开」必须真的打开

@@ -393,10 +393,16 @@ export function apply(ctx, pluginConfig = {}) {
         const cooling = tfCoolingDown(st);
         consultChain = {
           providers: Object.keys(CONSULT_PROVIDERS),
+          // ❗2026-12-08 起默认链固定为 portdan（用户要求「不再用别的」），
+          // 「今天用过没」不再影响任何决策。下面这几个字段留作历史展示，
+          // 别把它们当成「下一次会问谁」的依据。
+          defaultOrder: ['portdan'],
+          failoverOrder: ['portdan', 'aisz'],
           lastPortdanDay: st.lastPortdanDay ? String(st.lastPortdanDay) : '',
           usedPortdanToday: st.lastPortdanDay === today,
           today,
-          nextPick: st.lastPortdanDay === today ? (cooling ? 'portdan' : 'tokenfuture') : 'portdan',
+          nextPick: 'portdan',
+          legacyFieldsNote: 'lastPortdanDay / usedPortdanToday / tokenfuture 是 0.9.5 及以前的「每天一次 portdan」机制留下的，现在只做展示，不参与决策',
           tokenfuture: {
             coolingDown: cooling,
             exhaustedAt: Number(st.tfExhaustedAt) > 0 ? new Date(Number(st.tfExhaustedAt)).toISOString() : '',
@@ -576,14 +582,14 @@ export function apply(ctx, pluginConfig = {}) {
       question: { type: 'string', required: true, description: '要判断的问题本身，需自包含（Codex 看不到本对话）' },
       context: { type: 'string', description: '材料：需求原文、diff 摘要、测试结果、来源摘录' },
       options: { type: 'array', items: { type: 'string' }, description: 'mode=compare 时的候选方案（每条一句话）' },
-      provider: { type: 'string', enum: ['portdan', 'tokenfuture', 'aisz', 'quna-sonnet', 'quna-opus'], description: '可选：钉死某条上游。portdan / tokenfuture 都是 gpt-6.1-sol，aisz 是 gpt-6.1-terra，quna-sonnet 是 claude-sonnet-5-5，quna-opus 是 claude-opus-5-5。不填就走链：当天第一次 portdan → tokenfuture → aisz，之后 tokenfuture → portdan → aisz（tf 报没余额后 24 小时内跳过它）。填了视为钉死，只问这一条。' },
-      judges: { type: 'array', items: { type: 'string' }, description: '可选：并行会审的 judge 列表。默认不传 = 只问一家 ["portdan"]（GPT-6.1-sol，走 provider 链、失败自动换后端）；传两家以上才真的并行（每位独立回答、互不拖累），用来做交叉验证 —— 那是按需，不是默认。顶层 ok = 至少一条成功；失败的列在 failed 里，不能当成「没意见」。若 judge 之间结论方向相反会列进 conflicts，此时不签发 reviewId。注意 quna-sonnet 与 quna-opus 同属一家厂商，同时选两个不构成跨厂商独立意见（返回里 vendors 会显示实际厂商数）。传 [] 或只传一个则退化为单路。' },
+      provider: { type: 'string', enum: ['portdan', 'tokenfuture', 'aisz', 'quna-sonnet', 'quna-opus'], description: '可选：钉死某条上游。portdan / tokenfuture 都是 gpt-6.1-sol，aisz 是 gpt-6.1-terra，quna-sonnet 是 claude-sonnet-5-5，quna-opus 是 claude-opus-5-5。不填就用默认链：portdan 问 2 次（2026-12-08 起默认只走 portdan，tokenfuture 已从默认链摘除）。填了视为钉死，只问这一条；要它失败后再补一条备用，得同时传 failover:true（那时 portdan 会补 aisz，其它家补 portdan）。' },
+      judges: { type: 'array', items: { type: 'string' }, description: '可选：并行会审的 judge 列表。默认不传 = 只问一家 ["portdan"]（GPT-6.1-sol，走默认链、默认不换后端）；传两家以上才真的并行（每位独立回答、互不拖累），用来做交叉验证 —— 那是按需，不是默认。顶层 ok = 至少一条成功；失败的列在 failed 里，不能当成「没意见」。若 judge 之间结论方向相反会列进 conflicts，此时不签发 reviewId。注意 quna-sonnet 与 quna-opus 同属一家厂商，同时选两个不构成跨厂商独立意见（返回里 vendors 会显示实际厂商数）。传 [] 或只传一个则退化为单路。' },
       material: { type: 'array', items: { type: 'string' }, description: '可选：把指定文件的真实内容贴进 prompt（相对 cwd 或绝对路径）。只读、不修改。安全边界：必须在 cwd / workRoots 之内（realpath 后校验，挡符号链接逃逸）、拒绝 .env / .credentials.yaml / *.pem / *.key / id_rsa 等凭据文件、拒绝 .git / node_modules / .ssh 目录、单文件 60KB、总量 200KB 封顶（超了截断并标注）。被拒的文件会列进返回的 materialRejected，不会静默跳过。' },
       dual: { type: 'boolean', description: '可选：同时问遍布两条上游，两份回答都返回，用来对照两家的失败率、速度与判断差异。开了它就忽略 provider。' },
       forceRound: { type: 'boolean', description: '已废弃，传了也不会放宽固定环节闸（design / delivery 各一次）。留这个字段只为不破坏旧调用：它的作用现在只剩「给任务级 consult-budget.json 的那一层加 2 轮余量」。真要追加一次会审，那是政策例外 —— 人工直接编辑 <stateDir>/consult-rework.json。' },
       timeoutMs: { type: 'integer', description: '单次尝试的超时毫秒；默认 180000，夹在 30000~300000' },
-      failover: { type: 'boolean', description: '可选：是否允许换后端（默认开）。不指定 provider 时控制整条链；显式指定 provider 时视为钉死，传 true 才补一条备用。本机执行器故障、缺环境变量、内容被策略拦截这三种情况不会切换（换后端只会同样失败，或等于绕过策略）。' },
-      deadlineMs: { type: 'integer', description: '可选：整次会审的总预算毫秒（含重试与切换），默认 timeoutMs×2，夹在 60000~900000。到点就收手，不会把多次单次超时累加成总时长。三条实际限制要知道：(1) 后面还有备用后端时，每次给主端算超时会先扣掉 90000ms 预留，否则主端两次慢失败就能把预算吃干、备用一次都起不来；注意这是「扣给后面」，不保证备用真能拿到 90000ms —— 主端第一次仍可能占满 timeoutMs，预留只在后续每次计算时才生效，且还要再被下面两条继续压缩；(2) 备用 aisz 单次最多 120000ms（即使你给的 timeoutMs 和剩余预算更大）；(3) 剩余预算不足 18000ms 时不会启动任何新尝试（其中 3000ms 是留给自己清理进程与写盘的）。预算挡下后续尝试时，返回里会有 stoppedBy=budget 与 budgetNote，此时 reason 只代表最后一次真正跑完的尝试。' },
+      failover: { type: 'boolean', description: '可选：是否允许换后端（**默认关**，2026-12-08 起）。不传或传 false = 只问 portdan（问 2 次）；传 true = portdan 问 2 次失败后再问 aisz 1 次。显式指定 provider 时同样默认钉死，传 true 才补一条备用（portdan 补 aisz，其它家补 portdan）。本机执行器故障、缺环境变量、内容被策略拦截这三种情况不会切换（换后端只会同样失败，或等于绕过策略）。' },
+      deadlineMs: { type: 'integer', description: '可选：整次会审的总预算毫秒（含重试与切换），默认 timeoutMs×2，夹在 60000~900000。到点就收手，不会把多次单次超时累加成总时长。三条实际限制要知道：(1) 后面还有备用后端时（只有 failover:true 才会出现），每次给主端算超时会先扣掉 90000ms 预留，否则主端两次慢失败就能把预算吃干、备用一次都起不来；注意这是「扣给后面」，不保证备用真能拿到 90000ms —— 主端第一次仍可能占满 timeoutMs，预留只在后续每次计算时才生效，且还要再被下面两条继续压缩；(2) 备用 aisz 单次最多 120000ms（即使你给的 timeoutMs 和剩余预算更大）；(3) 剩余预算不足 18000ms 时不会启动任何新尝试（其中 3000ms 是留给自己清理进程与写盘的）。预算挡下后续尝试时，返回里会有 stoppedBy=budget 与 budgetNote，此时 reason 只代表最后一次真正跑完的尝试。' },
       cwd: { type: 'string', description: '可选：让 Codex 以这个目录为工作目录（审某个项目时指向它；目录不存在则忽略）' },
       paths: {
         type: 'array',
@@ -962,8 +968,10 @@ export function apply(ctx, pluginConfig = {}) {
       //                            链上的 portdan / tokenfuture / aisz **全是 GPT 系**
       //                            （gpt-6.1-sol / gpt-6.1-sol / gpt-6.1-terra），换后端不换厂商，
       //                            所以走链仍然满足「默认只问 GPT」，不是把问题悄悄甩给 Claude。
-      //                            不加钉死是有意的：显式 provider 会关掉 failover（planStages 里
-      //                            profile 分支只建单后端），而上游抖动是常有的事，钉死等于让默认路径更脆。
+      //                            ❗2026-12-08 用户改口径：「以后默认 gpt 会审走 portdan 渠道，
+      //                            不再用别的」。默认链现在就是单家 portdan（问 2 次），
+      //                            tokenfuture 从默认链摘除（本机根本没有 TOKENFUTURE_API_KEY，
+      //                            走到它必然 missing_env）。要兜底得显式传 failover:true。
       //                            实际回答的是哪家会回在结果的 provider 字段里，调用方看得见。
       //   · judges 恰好一个       → 退化为单路（原描述如此承诺，原代码没做，会审 sonnet 指出）
       //   · judges: []           → 也退化为单路（「我就要单路但不想写 provider」的出口）

@@ -29,7 +29,7 @@ const cfg = {
 if (process.argv[2] === 'aggregate') {
   // 直接验证聚合分支：把 runConsultParallel 的输入换成假 judge 不现实（它真起进程），
   // 所以这里只验证「vendor 计数」「冲突检测」「签发条件」三件事的判定表。
-  const { vendorCount } = await import('./lib/consult.js');
+  const { vendorCount } = await import('../lib/consult.js');
   const cases = [
     { names: ['portdan', 'quna-sonnet'], want: 2 },
     { names: ['quna-sonnet', 'quna-opus'], want: 1 },

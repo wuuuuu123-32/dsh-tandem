@@ -1,4 +1,6 @@
 // 会审后端链路的规则测试：不联网、不起 codex，只验「这次该问谁」。
+// ❗2026-12-08 用户改口径：默认只走 portdan，tokenfuture 从默认链摘除。
+// 这组断言就是那句话的可执行版本 —— 谁再把 tf 塞回默认链，这里立刻红。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,55 +14,66 @@ const t = (name, actual, expect) => {
 };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tandem-chain-'));
 
-// 1) 当天第一次：portdan 打头，带 dailyPick
+// 1) 默认：只有 portdan，问两次，不带 dailyPick（认领机制已从决策路径移除）
 {
   const dir = tmp();
   const s = planStages(dir);
-  t('首次 → 顺序 pd/tf/aisz', s.map(x => x.tag), ['portdan', 'tokenfuture', 'aisz']);
-  t('首次 → 只有第一家带 dailyPick', s.map(x => !!x.dailyPick), [true, false, false]);
-  t('首次 → 会在磁盘留下当天认领文件', fs.readdirSync(dir).some(f => f.startsWith('portdan-used-')), true);
+  t('默认 → 只有 portdan', s.map(x => x.tag), ['portdan']);
+  t('默认 → 问两次', s[0].maxAttempts, 2);
+  t('默认 → 不再有 dailyPick', s.some(x => x.dailyPick), false);
+  t('默认 → 不产生认领文件', fs.readdirSync(dir).filter(f => f.startsWith('portdan-used-')).length, 0);
 }
-// 2) 同一天第二次：锁已存在 → tf 打头
+// 2) 同一天反复调用：形状完全不变（不再有「第二次换人打头」这回事）
 {
   const dir = tmp();
   planStages(dir);
   const s = planStages(dir);
-  t('当天第二次 → 顺序 tf/pd/aisz', s.map(x => x.tag), ['tokenfuture', 'portdan', 'aisz']);
+  t('当天第二次 → 仍是 portdan', s.map(x => x.tag), ['portdan']);
   t('当天第二次 → 没有 dailyPick', s.some(x => x.dailyPick), false);
 }
-// 3) tf 处于没余额退避期 → 整条链跳过它
+// 3) tf 的冷却状态不再影响默认链（它已不在链上，冷却只影响显式 provider:tokenfuture）
 {
   const dir = tmp();
   writeProviderState(dir, { tfExhaustedAt: Date.now() - 1000, tfExhaustedReason: 'insufficient balance' });
-  t('tf 冷却中 → 首次链 pd/aisz', planStages(dir).map(x => x.tag), ['portdan', 'aisz']);
-  const dir2 = tmp();
-  writeProviderState(dir2, { tfExhaustedAt: Date.now() - 1000 });
-  planStages(dir2);
-  t('tf 冷却中 → 非首次链 pd/aisz', planStages(dir2).map(x => x.tag), ['portdan', 'aisz']);
+  t('tf 冷却中 → 默认链仍是 portdan', planStages(dir).map(x => x.tag), ['portdan']);
+  t('tf 冷却中 → 冷却判定本身仍为 true', tfCoolingDown(readProviderState(dir)), true);
 }
-// 4) 退避到期 → tf 回到链里
+// 4) 退避到期：冷却判定翻转，但默认链不受影响
 {
   const dir = tmp();
   writeProviderState(dir, { tfExhaustedAt: Date.now() - TF_EXHAUST_TTL - 1000 });
   t('tf 退避过期 → 冷却判定为 false', tfCoolingDown(readProviderState(dir)), false);
-  planStages(dir);
-  t('tf 退避过期 → 非首次仍以 tf 打头', planStages(dir).map(x => x.tag), ['tokenfuture', 'portdan', 'aisz']);
+  t('tf 退避过期 → 默认链仍是 portdan', planStages(dir).map(x => x.tag), ['portdan']);
 }
-// 5) 跨天：昨天的日期不该挡住今天
+// 5) 跨天：昨天的记录不影响今天的形状（形状本来就与日期无关）
 {
   const dir = tmp();
   writeProviderState(dir, { lastPortdanDay: '2000-01-01' });
-  t('跨天 → 今天仍算首次', planStages(dir).map(x => x.tag), ['portdan', 'tokenfuture', 'aisz']);
+  t('跨天 → 默认链仍是 portdan', planStages(dir).map(x => x.tag), ['portdan']);
+  const dir2 = tmp();
+  writeProviderState(dir2, { lastPortdanDay: localDay() });
+  t('今天已用过 → 默认链仍是 portdan（不再降级）', planStages(dir2).map(x => x.tag), ['portdan']);
 }
-// 6) 显式 pin 与 failover 的语义
+// 6) 显式 pin 与 failover 的语义（三态塌成两态，且显式不能比默认更弱）
 {
   const dir = tmp();
   const pin = planStages(dir, { profile: { ...CONSULT_PROVIDERS.aisz, name: 'aisz' } });
   t('显式 pin aisz → 只有一家', pin.map(x => x.tag), ['aisz']);
+  t('显式 pin → 问两次', pin[0].maxAttempts, 2);
   const pinF = planStages(dir, { profile: { ...CONSULT_PROVIDERS.portdan, name: 'portdan' }, failover: true });
   t('pin portdan + failover:true → 补 aisz', pinF.map(x => x.tag), ['portdan', 'aisz']);
   const off = planStages(dir, { failover: false });
   t('failover:false → 只问 portdan', off.map(x => x.tag), ['portdan']);
+  const on = planStages(dir, { failover: true });
+  t('failover:true → portdan 后补 aisz', on.map(x => x.tag), ['portdan', 'aisz']);
+  t('failover:true 的备用只问一次', on[1].maxAttempts, 1);
+  // ❗这条是复核反例 2 锁住的：显式钉 portdan + 要兜底，必须与不钉 + 要兜底**完全相同**，
+  // 否则「说得越明确、拿到的越弱」。
+  t('pin portdan + failover:true 与不 pin + failover:true 同形',
+    JSON.stringify(pinF.map(x => [x.tag, x.maxAttempts])),
+    JSON.stringify(on.map(x => [x.tag, x.maxAttempts])));
+  const pinAiszF = planStages(dir, { profile: { ...CONSULT_PROVIDERS.aisz, name: 'aisz' }, failover: true });
+  t('pin aisz + failover:true → 补 portdan（让位者不是写死 portdan）', pinAiszF.map(x => x.tag), ['aisz', 'portdan']);
 }
 // 7) 状态文件损坏 / 缺失不该让链路崩
 {
@@ -77,10 +90,18 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tandem-chain-'));
   t('localDay 不按 UTC 切天', d, '2026-01-05');
   t('localDay 格式', /^\d{4}-\d{2}-\d{2}$/.test(localDay()), true);
 }
-// 9) 三个后端都带 baseURL（否则 codex 会回落到 config.toml 里的旧网关）
+// 9) 每家都带 baseURL（否则 codex 会回落到 config.toml 里的旧网关）
 {
   t('每家都有 baseURL', Object.values(CONSULT_PROVIDERS).every(p => /^https:\/\//.test(p.baseURL || '')), true);
   t('tf 与 portdan 同模型', CONSULT_PROVIDERS.tokenfuture.model, CONSULT_PROVIDERS.portdan.model);
+}
+// 10) 默认链上出现的每一家都必须有凭据环境变量（否则必然 missing_env）
+// ❗这条是 2026-12-08 改动的直接动机：本机没有 TOKENFUTURE_API_KEY，而默认链走它必挂。
+{
+  const defaultTags = planStages(tmp()).map(x => x.tag);
+  t('默认链不含 tokenfuture', defaultTags.includes('tokenfuture'), false);
+  t('默认链不含 aisz（备用要显式要）', defaultTags.includes('aisz'), false);
+  t('默认链每家都有 envKey 声明', defaultTags.every(n => !!CONSULT_PROVIDERS[n].envKey), true);
 }
 console.log((fail ? 'FAILED ' : 'ALL PASS ') + pass + '/' + (pass + fail));
 process.exit(fail ? 1 : 0);
