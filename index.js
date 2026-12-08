@@ -639,7 +639,7 @@ export function apply(ctx, pluginConfig = {}) {
           reviewNote: { type: 'string', description: '关于凭证的说明：没签发时给出原因（未指定 paths / 有 judge 失败 / 有冲突 / 有否决 / 结论读不出 / 文件在会审期间被改），签发时说明覆盖范围' },
           budget: {
             type: 'object',
-            description: '会审轮次预算：同一任务（按 paths 集合认身份，24 小时窗口）默认最多 2 轮，用满后工具直接拒绝并返回 error。key 是任务标识，used 是**这一轮之前**已用轮数，remaining 是还剩几轮',
+            description: '会审轮次预算：同一任务（按 paths 集合认身份，24 小时窗口）默认最多 2 轮，用满后工具直接拒绝并返回 error。key 是任务标识，used 是**这一轮之前**已用轮数，remaining 是还剩几轮。refunded:true 表示这次上游根本没跑起来（零判定），这一格已退回、used 不变',
             additionalProperties: false,
             properties: {
               key: { type: 'string', required: true },
@@ -647,6 +647,10 @@ export function apply(ctx, pluginConfig = {}) {
               used: { type: 'integer', required: true },
               maxRounds: { type: 'integer', required: true },
               remaining: { type: 'integer', required: true },
+              // ❗2026-12-08：退款分支会返回这两项，而这里是 additionalProperties:false ——
+              // 不声明就会重演「运行时返回了、schema 没写、宿主判违规」那个坑（第 18 轮会审同样的问题）。
+              refunded: { type: 'boolean', description: '这次上游没跑起来（零判定），额度已退回' },
+              note: { type: 'string' },
             },
           },
           // ❗这两项必须声明（2026-11-17）：运行时确实会返回，而这里是 additionalProperties:false ——
@@ -664,6 +668,8 @@ export function apply(ctx, pluginConfig = {}) {
               rootSession: { type: 'string' },
               turn: { type: 'integer', description: '本轮对话的轮次号（内核 turn/start 的编号）；额度按它刷新。拿不到时为 null' },
               note: { type: 'string' },
+              // ❗2026-12-08：退款分支会返回，理由同 budget.refunded。
+              refunded: { type: 'boolean', description: '这次上游没跑起来（零判定），这一格已退回、本轮还能再用' },
             },
           },
           judges: { type: 'array', items: { type: 'string' }, description: '并行模式（传了 judges）时才有：这次实际问了哪几家' },
@@ -1074,6 +1080,30 @@ export function apply(ctx, pluginConfig = {}) {
       }
       const reworkClaim = rework._ticket;
       const reworkVerdicts = (v) => (Array.isArray(v) ? v : []);
+      // ❗2026-12-08：`recordRound` / `recordRework` 在「上游根本没跑起来、一个判定都没拿到」时
+      // 会把这次认领撤销（额度还回去）。返回给调用方的 used/remaining 必须跟着变，
+      // 否则人看到的还是「已经用掉两轮」，于是以为被闸门卡死、转头去手工改账本 —— 那才是真正的坏结果。
+      const budgetView = (rec) => (rec && rec.refunded
+        ? {
+          key: budgetKey,
+          round: budget.round,
+          used: budget.used,
+          maxRounds: budget.maxRounds,
+          remaining: Math.min(budget.maxRounds, budget.remaining + 1),
+          refunded: true,
+          note: '这次上游没跑起来（零判定），任务级额度已退回，可以再问。',
+        }
+        : { key: budgetKey, round: budget.round, used: budget.used + 1, maxRounds: budget.maxRounds, remaining: budget.remaining });
+      const reworkView = (rec) => ({
+        phase: String(rework.phase || ''),
+        used: rework.used,
+        phases: PHASES,
+        rootSession: String(rework.rootSession || ''),
+        ...(Number.isInteger(reworkTurn) ? { turn: reworkTurn } : {}),
+        ...(rec && rec.refunded
+          ? { refunded: true, note: '这次上游没跑起来（零判定），「' + String(rework.phase || '') + '」这一格已退回，本轮还能再用。' }
+          : {}),
+      });
 
       if (wantParallel) {
         const par = await runConsultParallel({
@@ -1088,14 +1118,14 @@ export function apply(ctx, pluginConfig = {}) {
           // 签发前用它核对「注入的字节」与「此刻磁盘上的字节」（第 16 轮会审 portdan）。
           materialItems,
         });
-        recordRound(cfg.stateDir, budgetKey, { ok: par.ok, verdicts: par.verdicts || [], reviewId: par.reviewId, ms: par.ms });
+        const parRound = recordRound(cfg.stateDir, budgetKey, { ok: par.ok, verdicts: par.verdicts || [], reviewId: par.reviewId, ms: par.ms });
         // 返工轮记账：并行分支的 verdicts 是 [{judge, verdict}] 形状，recordRework 会拆出 verdict。
-        recordRework(cfg.stateDir, reworkClaim, { ok: par.ok, verdicts: reworkVerdicts(par.verdicts), ms: par.ms });
+        const parRework = recordRework(cfg.stateDir, reworkClaim, { ok: par.ok, verdicts: reworkVerdicts(par.verdicts), ms: par.ms });
         return {
           ...par,
           mode,
-          budget: { key: budgetKey, round: budget.round, used: budget.used + 1, maxRounds: budget.maxRounds, remaining: budget.remaining },
-          rework: { phase: String(rework.phase || ''), used: rework.used, phases: PHASES, rootSession: String(rework.rootSession || ''), ...(Number.isInteger(reworkTurn) ? { turn: reworkTurn } : {}) },
+          budget: budgetView(parRound),
+          rework: reworkView(parRework),
           ...(materialRejected.length ? { materialRejected } : {}),
           ...(materialStats ? { materialStats } : {}),
         };
@@ -1142,10 +1172,10 @@ export function apply(ctx, pluginConfig = {}) {
           };
         });
         const bothOk = dual.every(d => d && d.ok);
-        recordRound(cfg.stateDir, budgetKey, { ok: dual.some(d => d && d.ok), ms: Math.max(0, ...dual.map(d => d.ms)) });
+        const dualRound = recordRound(cfg.stateDir, budgetKey, { ok: dual.some(d => d && d.ok), ms: Math.max(0, ...dual.map(d => d.ms)) });
         // dual 下没有统一 verdict（两份独立意见），但「两家都失败」本身就是明确的返工信号；
         // 传 fail 让下一轮算返工 —— 否则 dual 模式会成为不计数的免费通道。
-        recordRework(cfg.stateDir, reworkClaim, {
+        const dualRework = recordRework(cfg.stateDir, reworkClaim, {
           ok: dual.some(d => d && d.ok),
           verdicts: dual.every(d => d && d.ok) ? ['pass'] : (dual.some(d => d && d.ok) ? ['unclear'] : ['fail']),
           ms: Math.max(0, ...dual.map(d => d.ms)),
@@ -1154,8 +1184,8 @@ export function apply(ctx, pluginConfig = {}) {
           ok: bothOk,
           mode,
           ms: Math.max(0, ...dual.map(d => d.ms)),
-          budget: { key: budgetKey, round: budget.round, used: budget.used + 1, maxRounds: budget.maxRounds, remaining: budget.remaining },
-          rework: { phase: String(rework.phase || ''), used: rework.used, phases: PHASES, rootSession: String(rework.rootSession || ''), ...(Number.isInteger(reworkTurn) ? { turn: reworkTurn } : {}) },
+          budget: budgetView(dualRound),
+          rework: reworkView(dualRework),
           note: (bothOk ? 'dual 模式：两份回答都在 dual 里，逐条对照后再下判断；'
               : 'dual 模式但有上游失败（看各条的 reason/hint）；failed 的那条不能当成「没意见」；')
             + 'dual 下已忽略 provider 入参，也不签发 reviewId（两份独立意见不等于覆盖了某段改动）',
@@ -1195,7 +1225,7 @@ export function apply(ctx, pluginConfig = {}) {
         materialItems,
       });
       const answer = res.answer || {};
-      recordRound(cfg.stateDir, budgetKey, {
+      const singleRound = recordRound(cfg.stateDir, budgetKey, {
         ok: res.ok,
         verdicts: res.verdicts || (res.verdict ? [res.verdict] : []),
         reviewId: res.reviewId,
@@ -1205,7 +1235,7 @@ export function apply(ctx, pluginConfig = {}) {
       // ❗上游整体失败（ok:false 且一个判定都没有）时 recordRework 会把这次认领**撤销**、
       //   额度还回来 —— 那是网络/上游问题，不是我在反复磨同一件事。
       //   （2026-12-08 会审反例前，这里只有注释、实现里没有这条判断，实测额度会被吃掉。）
-      recordRework(cfg.stateDir, reworkClaim, {
+      const singleRework = recordRework(cfg.stateDir, reworkClaim, {
         ok: res.ok,
         verdicts: reworkVerdicts(res.verdicts || (res.verdict ? [res.verdict] : [])),
         ms: res.ms,
@@ -1215,8 +1245,8 @@ export function apply(ctx, pluginConfig = {}) {
         ok: res.ok,
         mode,
         ms: res.ms,
-        budget: { key: budgetKey, round: budget.round, used: budget.used + 1, maxRounds: budget.maxRounds, remaining: budget.remaining },
-        rework: { phase: String(rework.phase || ''), used: rework.used, phases: PHASES, rootSession: String(rework.rootSession || ''), ...(Number.isInteger(reworkTurn) ? { turn: reworkTurn } : {}) },
+        budget: budgetView(singleRound),
+        rework: reworkView(singleRework),
         ...(res.provider === undefined ? {} : { provider: res.provider }),
         ...(answer.conclusion === undefined ? {} : { conclusion: answer.conclusion }),
         ...(answer.evidence === undefined ? {} : { evidence: answer.evidence }),

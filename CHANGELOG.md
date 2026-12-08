@@ -1,5 +1,59 @@
 # 变更记录
 
+## 0.9.7 — 2026-12-08
+
+### 同一个缺陷的第二处副本：任务级轮次预算也会被「没跑起来」吃掉
+
+0.9.6 修的是 `lib/rework.js` 的 `recordRework`（固定环节闸：每轮 design / delivery 各一格）。修完当场又踩了一次，才发现在 `lib/budget.js` 里还有一份**一模一样**的逻辑，而且没修：
+
+```
+两次会审都因为 Missing environment variable: TOKENFUTURE_API_KEY
+在 673 毫秒内失败 → consult-budget.json 里各记一轮 → used 2 / maxRounds 2 / remaining 0
+→ 这个任务（paths 集合）24 小时内再也问不了。
+```
+
+而这两次**一个判定都没拿到**，不是「在反复磨同一件事」—— 那正是这条额度要治的行为。
+
+#### 改了什么
+
+`lib/budget.js` 的 `recordRound()` 新增退款分支，判据三条**同时**满足才退：
+
+| 条件 | 为什么 |
+|---|---|
+| `ok === false`（显式假） | `ok: null` / 没传 = 「不知道结果」，照旧记账。否则「调用方忘了传 ok」就成了免费重试的口子 |
+| 解析后 `verdicts` 为空 | 上游给了任何一条判定就算真审过，哪怕判定是 fail —— 那是要扣的 |
+| 存在本次认领留下的 pending 占位 | 没有 pending 说明调用方压根没认领过，这一条是新补的账，不能因为「失败」就凭空消失 |
+
+退款时把那条 pending 从 `rounds` 里 `splice` 掉；整条记录退空则 `delete db.keys[key]`，不留一个 `{rounds: []}` 的空壳（空壳会让 `describe()` 报「已问 0 轮」这种自相矛盾的话）。留痕不靠这个文件 —— `consult-history.jsonl` 里每一次真实的子进程调用都在。
+
+#### 返回值跟着变（否则人会被自己的状态栏骗）
+
+`index.js` 里三处 `recordRound` / `recordRework` 的返回现在都经过 `budgetView()` / `reworkView()`。退款时 `budget.used` 不加、`remaining` 回补 1，并带 `refunded: true` 与一句说明。
+
+不加这一步的后果是具体的：人看到「已用 2/2、剩 0」，会以为被闸门卡死，然后去手工编辑 `consult-budget.json` —— 那才是真正的坏结果。
+
+`budget.refunded` / `budget.note` / `rework.refunded` 已补进工具 schema（那几处是 `additionalProperties: false`，不声明就会重演「运行时返回了、schema 没写、宿主判违规」的坑）。
+
+#### 测试
+
+`test/smoke-budget.mjs` 从 10 个用例增到 15 个，新增五条：
+
+- 零判定 + `ok:false` → `refunded: true`、任务键被删干净、还能再问且轮次号是 2 不是 3；
+- 有 `fail` 判定 → 不退，仍然拦住；
+- `ok: null` → 不退（不能借「不知道结果」免费重试）；
+- 没认领过就记失败 → 不退，如实记一条；
+- 只退最后一条 pending，前一轮已结算的记录不动。
+
+另修了旧用例「24 小时窗口：过期后自动清零」—— 它原来用空 `verdicts` 记一条失败，加了退款之后那一条会被撤掉，于是它测的就不再是时间窗口而是退款。改成记一条带 `fail` 判定的记录，并加注释说明为什么必须这么写。
+
+`npm test` 全绿（exit 0）。
+
+#### 顺带修
+
+`test/rework-phases.mjs` 第 24 行附近，0.9.6 用 PowerShell 双引号 here-string 写入时，`\r\n` 被写成了字面量 `` `r`n ``，整段注释压成一行。已拆回三行。
+
+---
+
 ## 0.9.6 — 2026-12-08
 
 ### 默认会审链路只走 portdan：把一条永远不会成功的分支从默认路径上摘掉

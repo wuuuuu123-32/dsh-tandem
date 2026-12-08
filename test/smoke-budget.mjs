@@ -108,7 +108,9 @@ test('24 小时窗口：过期后自动清零', () => {
   const key = taskKeyFor({ paths: PATHS_A });
   const t0 = Date.parse('2026-11-13T12:00:00Z');
   claimRound(dir, key, { maxRounds: 1, now: t0 });
-  recordRound(dir, key, { ok: false, now: t0 });
+  // ❗这里必须给一条判定：2026-12-08 起「零判定 + ok:false」会被退款（那不算问过一轮），
+  // 用空 verdicts 记一条失败会让这个用例测的不再是「时间窗口」而是「退款」。
+  recordRound(dir, key, { ok: false, verdicts: ['fail'], now: t0 });
 
   const later = claimRound(dir, key, { maxRounds: 1, now: t0 + 60 * 60 * 1000 });
   assert.equal(later.allowed, false, '一小时后仍在窗口内');
@@ -153,4 +155,63 @@ test('resetBudget 清空之后重新计数', () => {
   assert.equal(claimRound(dir, key, { maxRounds: 1 }).allowed, false);
   resetBudget(dir, key);
   assert.equal(claimRound(dir, key, { maxRounds: 1 }).allowed, true);
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 2026-12-08 加：没拿到判定的失败不占额度。
+// 事故原样：两次会审都因为 `Missing environment variable: TOKENFUTURE_API_KEY`
+// 在 600 毫秒内失败，却各占一格，第二次之后这个任务 24 小时内再也问不了。
+// ───────────────────────────────────────────────────────────────────────────
+
+test('上游没跑起来（零判定 + ok:false）：额度要还回来，且不留一条假历史', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+
+  const r1 = claimRound(dir, key, { maxRounds: 2 });
+  assert.equal(r1.allowed, true);
+  const item = recordRound(dir, key, { ok: false, verdicts: [], ms: 673 });
+  assert.equal(item.refunded, true, '零判定失败必须标 refunded');
+  assert.equal(readBudget(dir).keys[key], undefined, '退光之后这个任务键不该留空壳');
+  assert.equal(claimRound(dir, key, { maxRounds: 2 }).allowed, true, '还回来之后还能再问');
+  assert.equal(claimRound(dir, key, { maxRounds: 2 }).round, 2, '第二轮的轮次号是 2 不是 3');
+});
+
+test('退款不会把「真问过」的轮次还回去（fail 判定照扣）', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  claimRound(dir, key, { maxRounds: 1 });
+  const item = recordRound(dir, key, { ok: false, verdicts: ['fail'], ms: 8000 });
+  assert.equal(item.refunded, undefined, '拿到 fail 判定就是真审过，不退');
+  assert.equal(claimRound(dir, key, { maxRounds: 1 }).allowed, false, 'fail 之后仍要拦住');
+});
+
+test('ok 为 null（不知道结果）时照旧扣着，不退', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  claimRound(dir, key, { maxRounds: 1 });
+  const item = recordRound(dir, key, { ok: null, verdicts: [], ms: 100 });
+  assert.equal(item.refunded, undefined, 'ok:null 不是「失败」，是「不知道」—— 不能借这个口子免费重试');
+  assert.equal(claimRound(dir, key, { maxRounds: 1 }).allowed, false);
+});
+
+test('没认领过就记一条失败：补的账不能凭空消失', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  const item = recordRound(dir, key, { ok: false, verdicts: [], ms: 50 });
+  assert.equal(item.refunded, undefined, '没有 pending 占位可撤，只能如实记一条');
+  const rounds = readBudget(dir).keys[key].rounds;
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0].ok, false);
+});
+
+test('只退最后一条 pending，不误删前一轮已结算的记录', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  claimRound(dir, key, { maxRounds: 3 });
+  recordRound(dir, key, { ok: true, verdicts: ['pass'], ms: 9000 });
+  claimRound(dir, key, { maxRounds: 3 });          // 第 2 轮认领后失败
+  recordRound(dir, key, { ok: false, verdicts: [], ms: 300 });
+  const rounds = readBudget(dir).keys[key].rounds;
+  assert.equal(rounds.length, 1, '只剩第一轮那条');
+  assert.deepEqual(rounds[0].verdicts, ['pass']);
 });
