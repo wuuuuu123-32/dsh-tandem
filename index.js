@@ -245,10 +245,29 @@ const DEFAULTS = {
   reviewGuardFirst: 2,   // 未审文件达到几个才第一次提醒
   reviewGuardEvery: 4,   // 之后每多几个再提醒一次
   reviewGuardGate: 'deny',
+  // ❗提醒的时机（2026-12-08 加，事故驱动；同日第二次会审后改成 'off' 默认）。
+  //   'off'（默认）  = 完全不往对话里注入任何东西。唯一的动作是 pre-execute 拦一次 present ——
+  //                    那是一条**工具结果**（{kind:'deny', reason}），结构上就是工具返回，不会被误读成用户发言。
+  //   'delivery-only' = 只在 present 之后注入一条交付留痕。
+  //   'always'        = 老行为，攒够数量就在任意工具返回后插一条。
+  // 为什么默认从 delivery-only 再退到 off：这条提醒是 additionalContexts 注入的，role 固定 'user'，
+  // 在对话里和真人发言长得一模一样。2026-12-08 真的骗过我自己一次 —— 收到提醒后转头去重跑别的项目，
+  // 把用户当时正在问的问题丢在一边。会审第二次（portdan）明确否决了「加前缀自证」这条路：
+  // 「改动降低了误触发，但仍可能被 user-role 提醒误导」。既然注入换不来动作、只会换来误判，
+  // 那就把注入整个关掉，把闸的价值留给 deny —— deny 走工具结果通道，不存在被当成用户发言的可能。
+  // 需要留痕的去处：交付账本 deliveries.jsonl + tandem_status 的 reviewGuard.lastDelivery。
+  reviewGuardNotice: 'off',
   // 自动求援：会话在一个目标上转了很久、用户又一直没开口时，插件自己把真实轨迹发给 Codex 看一眼。
   // 判据故意宽 —— 真实样本（APK 逆向会话）证明「重复动作 + 相同报错」那类判据几乎不响；
-  // 判断交给外部模型，插件只负责「到点问一句」。autoRescue=false 全关。
-  autoRescue: true,
+  // 判断交给外部模型，插件只负责「到点问一句」。
+  //
+  // ❗2026-12-08 会审第 1 条：「autoRescue 默认开启，它仍可通过 role:user 的 additionalContexts
+  //   注入假提醒，reviewGuardNotice='off' 并不能关闭这条路径」——成立。它给的最小必要修改是
+  //   「证明并固定 autoRescue 默认关闭（或移除其 role:user 注入）」。
+  //   这里选**默认关闭**：注入通道一旦被误读成用户发言，代价是整轮任务跑偏（本会话真实发生过），
+  //   而求援本身只是「卡住时问一句」，用户需要时在配置里写 "autoRescue": true 就能打开。
+  //   打开后也不是裸注入：observe() 的每条文案首行都强制自证「不是用户说话」（见 lib/rescue.js）。
+  autoRescue: false,
   rescueAfterCalls: 15,      // 自最后一条用户消息以来的工具调用数
   rescueAfterMin: 10,        // 且距最后一条用户消息至少这么多分钟
   rescueCooldownMin: 20,     // 两次求援之间至少隔这么久
@@ -280,6 +299,11 @@ export function resolveConfig(pluginConfig = {}) {
   merged.reviewGuardEvery = Number(merged.reviewGuardEvery) >= 1
     ? Math.min(Math.floor(Number(merged.reviewGuardEvery)), 50) : DEFAULTS.reviewGuardEvery;
   merged.reviewGuardGate = merged.reviewGuardGate === 'off' ? 'off' : 'deny';
+  // ❗三档白名单：off / delivery-only / always。写错值一律落回 off（默认闭嘴），
+  //   绝不能让一个拼错的配置把注入通道重新打开 —— 那条通道的代价是「被当成用户发言」。
+  merged.reviewGuardNotice = ['off', 'delivery-only', 'always'].includes(merged.reviewGuardNotice)
+    ? merged.reviewGuardNotice
+    : DEFAULTS.reviewGuardNotice;
   return merged;
 }
 
@@ -1024,7 +1048,18 @@ export function apply(ctx, pluginConfig = {}) {
             + '处理办法：①把这几轮的意见消化完，按失败项改代码，改完由人决定要不要再问；'
             + '②确实需要再问一轮时，那属于政策例外：由人直接编辑 <stateDir>/consult-rework.json（agent 没有放宽闸门的工具入口 —— forceRound 传了也不放宽固定环节那层）；'
             + '③换一个任务身份（不同 paths）会重新计数 —— 但那是另一件事，不是绕过。',
-          budget: { key: budgetKey, used: budget.used, maxRounds: budget.maxRounds, historyText: budget.historyText },
+          // ❗2026-12-08：这里原来返回 { key, used, maxRounds, historyText }，而 schema 里
+          // budget 是 additionalProperties:false 且 required 含 round / remaining、不含 historyText ——
+          // 于是「额度用满」这条最有用的拒绝，被宿主判成 invalid output 整个吞掉，调用方只看到
+          // `missing required property "value.budget.round"` 这种毫无线索的报错，还以为上游超时。
+          // 拒绝路径自己变成故障，正是本插件反复踩的坑；字段按 schema 补齐，historyText 拼进 error。
+          budget: {
+            key: budgetKey,
+            round: budget.round,
+            used: budget.used,
+            maxRounds: budget.maxRounds,
+            remaining: budget.remaining,
+          },
         };
       }
 
@@ -1059,6 +1094,18 @@ export function apply(ctx, pluginConfig = {}) {
           // ❗文案要能直接回答「为什么不让问了、现在该干什么」，否则被拦的人只会换个措辞再试 ——
           //   那正是这一层要治的病。lock-busy 要单独说清「不是额度问题」。
           error: (rework.reason === 'lock-busy' || rework.reason === 'bad-phase' ? '' : '机制拦下了这次会审（固定环节闸）。') + rework.error,
+          // ❗2026-12-08（本会话实测）：schema 里 budget 是 additionalProperties:false 且
+          // round / remaining 都带 required:true，而这条拒绝分支**整个 budget 都没返回** ——
+          // 于是「本轮这个环节已经用掉了」这条最有用的拒绝，被宿主判成 invalid output 整个吞掉，
+          // 调用方只看到 `missing required property "value.budget.round"`，还会误以为上游超时。
+          // 拒绝路径不许自己变成故障：把 budget 按 schema 补齐（额度已 release，remaining 取原值）。
+          budget: {
+            key: budgetKey,
+            round: budget.round,
+            used: budget.used,
+            maxRounds: budget.maxRounds,
+            remaining: budget.remaining,
+          },
           phase: String(rework.phase || phaseRaw || ''),
           rework: {
             reason: String(rework.reason || ''),
@@ -1717,18 +1764,28 @@ export function apply(ctx, pluginConfig = {}) {
     disposers.push(ctx.on('fs/edit-intent', onIntent, { prepend: true }));
 
     // 兜底 + 提醒：ops_replace / ops_batch 走外部 ops 服务、不过 fs 服务，只能从参数里认路径。
+    // ❗2026-12-08 第二次会审后的口径：**默认什么都不注入**（reviewGuardNotice='off'）。
+    //   这条钩子剩下的职责只有「记账 + 交付留痕落盘」，一律 return downstream 原样放行。
+    //   注入通道（additionalContexts）的 role 固定 'user'，无论文案怎么标注都可能被当成真人发言；
+    //   会审明确否决了「加前缀自证」这条路，所以不是把文案改好，而是不用这条通道。
+    //   还会说话的地方只剩 pre-execute 的 deny —— 那是工具结果，结构上不可能被误读。
     disposers.push(ctx.on('tools/post-execute', async (exec, _result, next) => {
       const downstream = await next(); // 下游异常原样上抛，不吞
       try {
         const session = sessionOf(exec);
         ledger.noteToolPaths(exec && exec.name, exec && exec.arguments, session);
-        // present 走交付分支：先推进提醒水位（交付时已经说过一次，不该紧接着再蹦一条），
-        // 再落一条交付账 —— 第一次被拦、第二次放行，这个放行不能在沉默里发生。
         let text = null;
         if (exec && exec.name === 'present') {
+          // 交付留痕：先推进提醒水位（交付时已经说过一次，不该紧接着再蹦一条），
+          // 再落一条交付账 —— 第一次被拦、第二次放行，这个放行不能在沉默里发生。
           ledger.reminder(session);
-          if (cfg.reviewGuardGate === 'deny') text = ledger.deliveryWarning(session, 'present');
-        } else {
+          if (cfg.reviewGuardNotice !== 'off' && cfg.reviewGuardGate === 'deny') {
+            text = ledger.deliveryWarning(session, 'present');
+          } else {
+            // 不注入也要落账：deliveryWarning 的返回值不用，副作用（写 deliveries.jsonl）必须保留。
+            ledger.deliveryWarning(session, 'present');
+          }
+        } else if (cfg.reviewGuardNotice === 'always') {
           text = ledger.reminder(session);
         }
         if (text) {

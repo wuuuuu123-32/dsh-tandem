@@ -8,10 +8,11 @@ const registered = [];
 const hooks = [];
 // ctx.on 必须 mock：会审闸与自动求援都靠 ctx.on 注册 hook，
 // 缺了它 apply 里那两段会各自抛错并被 try/catch 吞掉 —— 工具还在、闸却没了，测不出来。
-const ctx = {
+const mkCtx = () => ({
   tools: { register(t) { registered.push(t); return () => {}; } },
   on(event, fn, opts) { hooks.push({ event, fn, opts: opts || null }); return () => {}; },
-};
+});
+const ctx = mkCtx();
 apply(ctx, { codexCommand: 'codex', stateDir: 'C:/Users/123/.dsh/tandem-state' });
 
 const EXPECT = ['tandem_status', 'tandem_delegate', 'tandem_consult', 'tandem_check', 'tandem_reject'];
@@ -72,8 +73,27 @@ const intentHook = hooks.find(h => h.event === 'fs/write-intent');
 if (intentHook && !(intentHook.opts && intentHook.opts.prepend)) {
   fail.push('fs/write-intent 没带 prepend：会排在 dsh-fs-observation-policy 后面，永远轮不到');
 }
-if (hookEvents.filter(e => e === 'tools/post-execute').length < 2) {
-  fail.push('tools/post-execute 只注册了 ' + hookEvents.filter(e => e === 'tools/post-execute').length + ' 个（会审提醒与自动求援各需一个）');
+// 默认配置（autoRescue: false，见会审否决①）下，tools/post-execute 只有会审提醒这一个。
+// 求援那条必须**显式打开**才挂 —— 会审明确要求「证明并固定 autoRescue 默认关闭」，
+// 所以这里断言的是两个方向：默认 1 个；开了才是 2 个。
+const postCount = hookEvents.filter(e => e === 'tools/post-execute').length;
+if (postCount !== 1) {
+  fail.push('默认配置下 tools/post-execute 应只注册 1 个（会审提醒），实际 ' + postCount + ' 个');
+}
+
+// 反向断言：打开 autoRescue 后求援钩子必须真的挂上（默认关 ≠ 功能坏了）。
+const hooksOn = [];
+const ctxOn = {
+  tools: { register() { return () => {}; } },
+  on(event, fn, opts) { hooksOn.push({ event, fn, opts: opts || null }); return () => {}; },
+};
+apply(ctxOn, { codexCommand: 'codex', stateDir: 'C:/Users/123/.dsh/tandem-state', autoRescue: true });
+const postOn = hooksOn.filter(h => h.event === 'tools/post-execute').length;
+if (postOn !== 2) {
+  fail.push('autoRescue:true 时 tools/post-execute 应为 2 个（会审提醒 + 自动求援），实际 ' + postOn + ' 个');
+}
+if (!hooksOn.some(h => h.event === 'tools/post-execute' && typeof h.fn === 'function')) {
+  fail.push('autoRescue:true 时求援回调不是函数');
 }
 
 console.log('注册数:', registered.length, '→', names.join(', '));

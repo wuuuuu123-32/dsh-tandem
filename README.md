@@ -70,7 +70,7 @@ New-Item -ItemType Junction -Path node_modules\dsh-tandem -Target "D:\dsh\config
   "stateDir": "D:/dsh/config/dsh-tandem/state",
   "envKey": "PORTDAN_API_KEY",
   "reviewGuard": true,
-  "autoRescue": true,
+  "autoRescue": false,
   "rescueAfterCalls": 15,
   "rescueAfterMin": 10,
   "rescueCooldownMin": 20,
@@ -145,7 +145,7 @@ tandem_delegate { tasks: [...], reviewId: "rv-1a2b3c4d5e6f7a8b" }
 | 位置 | 干什么 |
 |---|---|
 | `fs/write-intent` / `fs/edit-intent` | **记账**。任何走 DSH fs 服务的写入 / 编辑都记下绝对路径，PTC 嵌套调用里的写操作同样经过这条线。这是主数据源——不从工具参数里猜路径 |
-| `tools/post-execute` | **提醒**。未审文件数到阈值就注入一条 user 消息（`source.kind = "dsh-tandem"`，不会被当成真人发言），点名具体文件 |
+| `tools/post-execute` | **记账 + 交付留痕**。默认**一句都不注入**（见下面 `reviewGuardNotice`）；`present` 之后把这次交付写进 `deliveries.jsonl` |
 | `tools/pre-execute` | **拦截**。`present` 在还有未审改动时被拒一次，带机器可读的 `code: "REVIEW_REQUIRED"` |
 
 配置（`config.example.json` 里都有）：
@@ -155,18 +155,41 @@ tandem_delegate { tasks: [...], reviewId: "rv-1a2b3c4d5e6f7a8b" }
   "reviewGuard": true,
   "reviewGuardFirst": 2,
   "reviewGuardEvery": 4,
-  "reviewGuardGate": "deny"
+  "reviewGuardGate": "deny",
+  "reviewGuardNotice": "off"
 }
 ```
 
-`reviewGuardFirst` 是第一次提醒的未审文件数（**不是等到第 3 个**——第一次出现未审改动就该说话），之后按 `reviewGuardEvery` 递增再提醒。`reviewGuardGate` 设成 `"off"` 则只提醒、不拦 `present`。
+`reviewGuardFirst` 是第一次提醒的未审文件数（**不是等到第 3 个**——第一次出现未审改动就该说话），之后按 `reviewGuardEvery` 递增再提醒。`reviewGuardGate` 设成 `"off"` 则保留记账与交付留痕、但不拦 `present`。
+
+`reviewGuardNotice` 决定**什么时候往对话里插话**：
+
+- `"off"`（默认）：**一句都不注入**。闸的价值全部落在 `pre-execute` 的 `deny` 上——那是**工具结果**，结构上不可能被误读成用户发言。留痕改走 `deliveries.jsonl` 与 `tandem_status`。
+- `"delivery-only"`：只有 `present` 之后才注入一条交付明示，其它工具只记账。
+- `"always"`：老行为——任意工具返回后，未审数到阈值就注入一条提醒。
+
+写错值（`"none"`、`null`、数字等）一律落回 `"off"`：这条配置的失效方向必须是「少说话」，不能是「多说」。
+
+**为什么默认一句话都不说。** 提醒是以 `role: "user"` 注入的（宿主 `createUserMessage` 的角色固定为 user，插件改不了），所以它在对话里**和用户本人说的话长得一模一样**。2026-12-08 真的骗过一次：agent 收到提醒后把它当成「用户让我去重跑那个项目」，转头去干别的，把用户当时真正问的问题丢在一边。
+
+第一版修法是「默认只在交付时插话 + 文案首行自证不是用户发言」。当天第二次会审（portdan）**否决了这条路**，原话是「改动降低了误触发，但仍可能被 user-role 提醒误导」，并要求「证明 present 必经或重启后去重语义成立」。它说得对：只要还走 `additionalContexts`，标注就只能降低概率，改不了这条通道的信任边界。所以最终改法是**把会审闸的注入通道整个关掉**，不是把文案写得更好——闸本来就只需要拦，不需要喊。
+
+**这条路径不止一处。** 第三轮会审（2026-12-08）指出：「默认 `reviewGuardNotice` 已关闭，但 `autoRescue` 的默认状态未被证明，它仍可通过 `role:user` 的 `additionalContexts` 注入假提醒，`reviewGuardNotice='off'` 并不能关闭这条路径」——成立。`autoRescue` 已同步改为**默认关闭**（要用的在配置里写 `"autoRescue": true`）；打开后它的每条注入首行都强制以「这次不是用户说话」开头。所以准确的说法是：**默认配置下插件不往对话里注入任何 `role:user` 消息**，而不是「注入通道在代码里不存在」。
+
+代价写在「能力边界」里：不经过 `present` 的交付（结论直接写在回复里）现在**完全没有即时提醒**。这是有意接受的——那条路上注入本来就换不来动作，只会换来误判。兜底是账本：未审改动留在 `ledger.jsonl` 里，`tandem_status` 随时数得到，下一次任何 `present` 照样拦。
 
 **闸只拦一次，但放行不沉默。** 第二次 `present` 放行——否则 agent 重试一下就永远交付不出去，闸会变成死锁而不是约束。代价是「拦一次」本身拦不住决心要交付的人，所以放行时补两件事：
 
-- 往对话里注入一条明示「这次交付含 N 个未经会审的改动」，让这件事出现在用户眼前，而不是烂在插件内部；
-- 往 `<stateDir>/deliveries.jsonl` 落一条 `{at, session, action, count, files}`，事后可查。
+- 往 `<stateDir>/deliveries.jsonl` 落一条 `{at, session, action, count, sig, sigVersion, files}`，事后可查（`tandem_status` 的 `reviewGuard.lastDelivery`）；
+- 显式开了 `reviewGuardNotice` 非 `off` 时，再往对话里注入一条明示。
 
-**重启不洗白。** 账本落盘在 `<stateDir>/ledger.jsonl`（一行 `{path, t}`，超过 400 行压到最近 200 条），插件启动时读回。DSH 重启一次就把未审状态清零，是这套机制最容易被打穿的地方——重启后一样拦得住、一样认那次已经发生过的会审。
+**重启不洗白，但有明确上限。** 账本落盘在 `<stateDir>/ledger.jsonl`（一行 `{path, t}`，超过 400 行压到最近 200 条），插件启动时读回。DSH 重启一次就把未审状态清零，是这套机制最容易被打穿的地方——重启后一样拦得住、一样认那次已经发生过的会审。
+
+交付账（`deliveries.jsonl`）的去重语义写死成三条，免得又变成含糊承诺：
+
+1. **签名是规范化的**：`sha256(JSON.stringify([session, count, 排序后的路径数组]))` 取前 32 位。路径顺序无关、分隔符无歧义、定长。`count` 必须进签名——账本每行只落前 20 条路径，未审超过 20 个时，不把「总共多少个」编进去，重启后重算的签名就永远对不上，去重会静默失效。
+2. **「同一批」的定义是「未审路径集合相同」**：集合变了就是新的一批，该记新账；集合没变才去重。
+3. **恢复读整个文件**，不是尾部 400 行；解析失败的行只可能出现在文件末尾（追加写 + 单进程），跳过并计数。文件涨到 5000 行时压到最近 1250 行（原子 rename），坏行在压缩时被剔掉。⇒ 「能记多久」是一个写死的数字（最近 1250 次交付），不是「永远」。
 
 ### 判定规则
 
@@ -181,12 +204,15 @@ tandem_delegate { tasks: [...], reviewId: "rv-1a2b3c4d5e6f7a8b" }
 - 路径是**词法**比较（`resolve` + win32 小写），不解析符号链接 / junction / subst 盘符 / UNC 别名。同一目录换个写法会被当成不同路径，方向是「多记账」而不是「漏记账」（`.jsonl` 本来就不在跟踪扩展名里，实际影响为零）。
 - 它只知道「有没有一次成功会审覆盖了这个文件」，判断不了「审得够不够」。
 - `present` 不是唯一的交付路径——结论直接写在回复里就不经过它。闸只能覆盖走 `present` 的交付。
+- 默认 `reviewGuardNotice: "off"` 之后，**不走 `present` 的交付没有任何即时提醒**。这是为关掉「假用户发言」这条通道付的价：账本仍记着（`tandem_status` 数得到），下一次 `present` 照样拦，但那一刻对话里是安静的。
 - 账本文件能被手工改写（本机信任模型，与会审标记同一条边界）。
 - 文件被删掉后从账本摘除（记账 10 秒后生效，窗口内可能短暂误报，取的是保守方向）。
 
-## 自动求援：转久了主动问一次 Codex（v0.5.0）
+## 自动求援：转久了主动问一次 Codex（v0.5.0，v0.9.12 起默认关闭）
 
 不是「卡住检测」—— 是「到点问一句」。判据故意宽，判断交给外部模型。
+
+**默认关闭**（`"autoRescue": false`）。原因不是功能不好用，是它的结论必须走 `role: "user"` 注入才能到达 agent——那和用户本人发言在对话里长得一模一样。2026-12-08 的会审明确把这条列为「不可接受、必须改」：会审闸的注入关掉了，但这条路径还开着，等于后门。要用就在配置里写 `"autoRescue": true`，代价自负：注入首行虽已强制自证「这次不是用户说话」，但**标注只能降低误判概率，改不了这条通道的信任边界**。
 
 **为什么这么做**：真实样本（一个 145 次工具调用、57 分钟没解决的 APK 逆向会话）里，显式失败只有 5 次且全是孤立的（连续失败段长度恒为 1），同一命令重复最多 6 次。任何「按重复次数 / 报错次数」写的判据在那个样本上都不会响。真正卡住的形态是：**一直在换动作、每一步都有局部结果、整体没推进、用户沉默**。
 
@@ -208,7 +234,7 @@ tandem_delegate { tasks: [...], reviewId: "rv-1a2b3c4d5e6f7a8b" }
 
 **重启就清零**（已知边界）：触发计数、正在跑的求援、待交付的结论都只在内存里，DSH 重启即丢。迟到的结论本来也不该跨重启塞进新会话，所以不为此加持久化；代价是重启后同一会话可能再问一次（同一会话每进程仍最多 3 次）。
 
-**关掉**：`"autoRescue": false`。只调阈值就改上面几个字段，重启 DSH 生效。
+**关掉 / 打开**：`"autoRescue": false`（默认）/ `true`。只调阈值就改上面几个字段，重启 DSH 生效。
 
 排查：`~/.dsh/tandem-state/load.log` 里有 `auto rescue installed (...)`，之后每次 `rescue fire / announce / deliver / drop` 都有一行。
 

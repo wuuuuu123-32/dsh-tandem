@@ -2,7 +2,7 @@
  * 会审闸的自测：不依赖 DSH 运行时，用假 ctx 把三个 hook 拉起来逐个触发。
  * 跑法：node test/guard.test.mjs
  */
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync, utimesSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { apply } from '../index.js';
@@ -118,7 +118,9 @@ console.log('— 插件挂钩（假 ctx 触发三个 hook）—');
     }
     return next();
   };
-  const dispose = apply(ctx, { stateDir: stateDir2, configFile: join(root, 'no-such.json'), reviewGuard: true, reviewGuardFirst: 2, reviewGuardEvery: 4 });
+  // ❗这里显式传 reviewGuardNotice:'always'：默认已改成 delivery-only（2026-12-08），
+  // 下面这组用例验的是「老行为」本身（任意工具返回后插一条提醒），所以必须把模式写死。
+  const dispose = apply(ctx, { stateDir: stateDir2, configFile: join(root, 'no-such.json'), reviewGuard: true, reviewGuardFirst: 2, reviewGuardEvery: 4, reviewGuardNotice: 'always' });
   ok(typeof dispose === 'function', 'apply 返回 dispose');
   ok(registered.length === 5, '注册了 5 个工具', String(registered.length));
   ok(handlers.has('fs/write-intent') && hookOpts('fs/write-intent')?.prepend === true, 'fs/write-intent 以 prepend 注册');
@@ -163,11 +165,138 @@ console.log('— 插件挂钩（假 ctx 触发三个 hook）—');
   review('rv-3', later(300000), [join(root, 'src')], stateDir2);
   const post2 = await post({ name: 'write', arguments: {}, agent: { session: 'sess-1' } });
   ok(!post2.additionalContexts, '覆盖之后不再提醒');
+
+  // ❗2026-12-08 新增：默认模式（delivery-only）下，非交付工具一律不插话。
+  // 这条提醒以 role:'user' 注入，长得和真人发言一样 —— 2026-12-08 真的骗过了 agent 一次
+  // （收到提醒后转头去重跑别的项目，把用户当时的问题丢在一边）。默认必须闭嘴，只在交付时说话。
+  {
+    const stateDir6 = join(root, 'state6');
+    const reg2 = [];
+    // ❗必须用数组 + waterfall：一个事件名挂两个钩子（会审闸 + 求援），Map 单值会被后者覆盖，
+    // 于是 postFn 拿到的是求援钩子 —— 2026-12-08 这里就假绿过一次（「不插话」根本没测到会审闸）。
+    const handlers2 = new Map();
+    const ctx2 = {
+      tools: { register: t => { reg2.push(t); return () => {}; } },
+      on: (name, fn, opts) => {
+        if (!handlers2.has(name)) handlers2.set(name, []);
+        handlers2.get(name).push({ fn, opts });
+        return () => {};
+      },
+    };
+    const chain2 = (name, exec, result = { kind: 'ok' }) => {
+      const list = handlers2.get(name) || [];
+      let next = () => Promise.resolve(result);
+      for (let i = list.length - 1; i >= 0; i--) {
+        const fn = list[i].fn;
+        const inner = next;
+        next = () => fn(exec, {}, inner);
+      }
+      return next();
+    };
+    apply(ctx2, { stateDir: stateDir6, configFile: join(root, 'no-such.json'), reviewGuard: true, reviewGuardFirst: 1, reviewGuardEvery: 1 });
+    const f1 = join(root, 'other', 'g1.js');
+    mkdirSync(join(root, 'other'), { recursive: true });
+    writeFileSync(f1, 'g');
+    await chain2('fs/write-intent', { targetKey: 'k', displayPath: f1 }, { kind: 'createIfAbsent' });
+    const r = await chain2('tools/post-execute', { name: 'write', arguments: {}, agent: { session: 'sess-6' } });
+    ok(!r.additionalContexts || r.additionalContexts.length === 0, '默认模式下普通工具返回不插话（不再冒充用户发言）');
+    // 默认（off）连交付也不注入 —— 会审第二次否决了「加前缀自证」：role 固定 'user'，标注不解决问题。
+    // 交付这件事改由「拦一次 + 落账」承担，不靠往对话里塞话。
+    const d = await chain2('tools/pre-execute', { name: 'present', arguments: {}, agent: { session: 'sess-6' } }, { kind: 'allow' });
+    ok(d.kind === 'deny', '默认模式下 present 照样被拦一次（闸的价值在 deny）');
+    ok((d.reason || '').includes('会审') && (d.reason || '').includes('改动'), 'deny 的 reason 里写明未审改动', (d.reason || '').slice(0, 40));
+    const p2 = await chain2('tools/post-execute', { name: 'present', arguments: {}, agent: { session: 'sess-6' } });
+    ok(!p2.additionalContexts || p2.additionalContexts.length === 0, '默认模式下交付也不注入任何消息');
+    // 但留痕必须还在：不注入 ≠ 不记账
+    const delivFile = join(stateDir6, 'deliveries.jsonl');
+    const delivText = existsSync(delivFile) ? readFileSync(delivFile, 'utf8').trim() : '';
+    ok(delivText.length > 0, '交付留痕仍写进 deliveries.jsonl（不注入也要落账）', delivText.slice(0, 60));
+    // 同一批再 present 一次不许重复记账（进程内去重）
+    const p3 = await chain2('tools/post-execute', { name: 'present', arguments: {}, agent: { session: 'sess-6' } });
+    const delivText2 = readFileSync(delivFile, 'utf8').trim();
+    ok(delivText2 === delivText, '同批第二次 present 不重复记账', String(delivText2.split('\n').length) + ' 行');
+
+    // 显式开 delivery-only 时才注入，且首行必须自证（这条文案留给愿意开的人）
+    const stateDir7 = join(root, 'state7');
+    const handlers3 = new Map();
+    const ctx3 = {
+      tools: { register: t => { registered.push(t); return () => {}; } },
+      on: (name, fn, opts) => {
+        if (!handlers3.has(name)) handlers3.set(name, []);
+        handlers3.get(name).push({ fn, opts });
+        return () => {};
+      },
+    };
+    const chain3 = (name, exec, result = { kind: 'ok' }) => {
+      const list = handlers3.get(name) || [];
+      let next = () => Promise.resolve(result);
+      for (let i = list.length - 1; i >= 0; i--) {
+        const fn = list[i].fn;
+        const inner = next;
+        next = () => fn(exec, {}, inner);
+      }
+      return next();
+    };
+    apply(ctx3, { stateDir: stateDir7, configFile: join(root, 'no-such.json'), reviewGuard: true, reviewGuardFirst: 1, reviewGuardEvery: 1, reviewGuardNotice: 'delivery-only' });
+    const f2 = join(root, 'other', 'g2.js');
+    writeFileSync(f2, 'g');
+    await chain3('fs/write-intent', { targetKey: 'k', displayPath: f2 }, { kind: 'createIfAbsent' });
+    await chain3('tools/pre-execute', { name: 'present', arguments: {}, agent: { session: 'sess-7' } }, { kind: 'allow' });
+    const p4 = await chain3('tools/post-execute', { name: 'present', arguments: {}, agent: { session: 'sess-7' } });
+    const note2 = p4.additionalContexts?.[0]?.content?.[0]?.text || '';
+    ok(note2.includes('未经会审'), 'delivery-only 模式下交付明示未审改动', note2.slice(0, 50));
+    ok(note2.startsWith('⚠️ 系统自动提示'), 'delivery-only 模式下首行自证「不是用户发言」', note2.slice(0, 40));
+  }
+
   const statusTool = registered.find(t => t.name === 'tandem_status');
   const status = await statusTool.execute({});
   ok(status.reviewGuard && status.reviewGuard.enabled === true, 'tandem_status 暴露 reviewGuard');
   ok(status.reviewGuard.unreviewed === 0, '状态下未审为 0', JSON.stringify(status.reviewGuard));
   dispose();
+}
+
+console.log('— 会审反例①：不调用 present 直接结束，未审改动去哪了 —');
+{
+  // 反例原话：「Agent 未调用 present 而直接结束最终回复时，有未审改动可能完全没有提醒。」
+  // 这是真的 —— present 本来就不是唯一交付路径（README 早就写了这条边界）。
+  // 但「没提醒」不等于「没记录」：未审改动留在账本里，tandem_status 随时可查，
+  // 下一轮任何一次 present 仍会拦。这里断言的是这个兜底，而不是假装覆盖了不经过 present 的交付。
+  const stateDir8 = join(root, 'state8');
+  const handlers8 = new Map();
+  const reg8 = [];
+  const ctx8 = {
+    tools: { register: t => { reg8.push(t); return () => {}; } },
+    on: (name, fn, opts) => {
+      if (!handlers8.has(name)) handlers8.set(name, []);
+      handlers8.get(name).push({ fn, opts });
+      return () => {};
+    },
+  };
+  const chain8 = (name, exec, result = { kind: 'ok' }) => {
+    const list = handlers8.get(name) || [];
+    let next = () => Promise.resolve(result);
+    for (let i = list.length - 1; i >= 0; i--) {
+      const fn = list[i].fn;
+      const inner = next;
+      next = () => fn(exec, {}, inner);
+    }
+    return next();
+  };
+  apply(ctx8, { stateDir: stateDir8, configFile: join(root, 'no-such.json'), reviewGuard: true, reviewGuardFirst: 1, reviewGuardEvery: 1 });
+  const f8 = join(root, 'quiet', 'q1.js');
+  mkdirSync(join(root, 'quiet'), { recursive: true });
+  writeFileSync(f8, 'q');
+  await chain8('fs/write-intent', { targetKey: 'k', displayPath: f8 }, { kind: 'createIfAbsent' });
+  // 一次普通工具返回：默认什么都不注入（这就是「静默」的窗口）
+  const r8 = await chain8('tools/post-execute', { name: 'write', arguments: {}, agent: { session: 'sess-8' } });
+  ok(!r8.additionalContexts || r8.additionalContexts.length === 0, '普通工具返回确实静默（已知窗口，不是 bug）');
+  // 但账本没丢：tandem_status 仍然数得到
+  const st8 = reg8.find(t => t.name === 'tandem_status');
+  const s8 = await st8.execute({});
+  ok(s8.reviewGuard.unreviewed >= 1, '静默但账本仍在：status 能看到未审改动', String(s8.reviewGuard.unreviewed));
+  // 下一轮交付仍然拦得住 —— 这是「静默窗口」的唯一兜底
+  const d8 = await chain8('tools/pre-execute', { name: 'present', arguments: {}, agent: { session: 'sess-8' } }, { kind: 'allow' });
+  ok(d8.kind === 'deny', '静默窗口之后，present 仍被拦一次', JSON.stringify(d8).slice(0, 60));
 }
 console.log('— state 目录：只排除自己的账本目录 —');
 {
@@ -222,8 +351,66 @@ console.log('— 交付留痕：放行不沉默 —');
   ok(led.summary().lastDelivery && led.summary().lastDelivery.count === 1, 'tandem_status 能读到交付账');
   const led2 = createLedger({ stateDir: stateDir4, firstAt: 1, every: 1 });
   ok(led2.lastDelivery() && led2.lastDelivery().count === 1, '重启后交付账仍可查');
+  // ❗会审反例③：deliveredOnce 是进程内 Set，重启就清空 —— 同一批改动重启后再 present 会不会多记一条？
+  // 现在 restoreDeliveries 会从 deliveries.jsonl 恢复签名，所以不该多记。这一条就是它的验收。
+  const beforeLines = readFileSync(join(stateDir4, 'deliveries.jsonl'), 'utf8').trim().split('\n').length;
+  const warn2 = led2.deliveryWarning('s1', 'present');
+  const afterLines = readFileSync(join(stateDir4, 'deliveries.jsonl'), 'utf8').trim().split('\n').length;
+  ok(afterLines === beforeLines, '重启后同会话同批再 present 不重复记账', beforeLines + ' -> ' + afterLines);
+  ok(typeof warn2 === 'string' && warn2.includes('未经会审'), '重启后仍给出留痕文案（只是不重复落账）');
+  // 不同会话必须各自落账 —— 去重键里带 session，不能把别人的交付吞掉
+  const warn3 = led2.deliveryWarning('s2', 'present');
+  const afterLines2 = readFileSync(join(stateDir4, 'deliveries.jsonl'), 'utf8').trim().split('\n').length;
+  ok(afterLines2 === afterLines + 1, '不同会话各自落账（去重键含 session）', String(warn3 && warn3.slice(0, 30)));
   review('rv-5', later(60000), [G1], stateDir4);
   ok(led.deliveryWarning('s1', 'present') === null, '没有未审改动时不落账');
+}
+
+console.log('— 交付账恢复：规范化签名 / 坏行 / 超过 20 条 —');
+{
+  // 会审第三轮否决②③的验收：签名必须与路径顺序无关、坏行不能中断恢复、
+  // 未审改动超过 20 个时重启后仍能去重（这条正是「签名用全量、账本只存 20 条」的漏洞）。
+  const stateDir9 = join(root, 'state9');
+  const dir9 = join(root, 'many');
+  mkdirSync(dir9, { recursive: true });
+  const many = [];
+  for (let i = 0; i < 25; i++) {
+    const f = join(dir9, 'm' + i + '.js');
+    writeFileSync(f, 'x');
+    many.push(f);
+  }
+  const led = createLedger({ stateDir: stateDir9, firstAt: 99, every: 99 });
+  for (const f of many) led.note(f, 's9');
+  ok(led.summary().unreviewed === 25, '25 个未审（超过账本存的 20 条）');
+  led.deliveryWarning('s9', 'present');
+  const file9 = join(stateDir9, 'deliveries.jsonl');
+  const row9 = JSON.parse(readFileSync(file9, 'utf8').trim().split('\n').pop());
+  ok(Array.isArray(row9.files) && row9.files.length === 20, '账本只落前 20 条路径', String(row9.files && row9.files.length));
+  ok(row9.count === 25, 'count 记的是全量 25');
+  ok(row9.sigVersion === 2, '签名带版本号（改算法必须进位）');
+
+  // 重启：用同样 25 个未审路径算签名，必须命中 —— 这是「签名覆盖写进去的那 20 条 + count」的验收
+  const led2 = createLedger({ stateDir: stateDir9, firstAt: 99, every: 99 });
+  const before = readFileSync(file9, 'utf8').trim().split('\n').length;
+  led2.deliveryWarning('s9', 'present');
+  const after = readFileSync(file9, 'utf8').trim().split('\n').length;
+  ok(after === before, '超过 20 条时重启后仍不重复记账（修复前这条会 FAIL）', before + ' -> ' + after);
+
+  // 坏行（撕裂的末行）不能中断恢复：写一行半截 JSON 再重启
+  appendFileSync(file9, '{"at":1,"session":"s9","files":["x');
+  const led3 = createLedger({ stateDir: stateDir9, firstAt: 99, every: 99 });
+  const before3 = readFileSync(file9, 'utf8').trim().split('\n').length;
+  led3.deliveryWarning('s9', 'present');
+  const after3 = readFileSync(file9, 'utf8').trim().split('\n').length;
+  ok(after3 === before3, '文件末尾有半行坏 JSON 时，恢复不中断、去重仍生效', before3 + ' -> ' + after3);
+
+  // 路径顺序无关：把同一批路径倒序记一次，签名应命中（不新增行）
+  const led4 = createLedger({ stateDir: join(root, 'state9b'), firstAt: 99, every: 99 });
+  for (const f of [...many].reverse()) led4.note(f, 's9');
+  led4.deliveryWarning('s9', 'present');
+  const rowB = JSON.parse(readFileSync(join(root, 'state9b', 'deliveries.jsonl'), 'utf8').trim().split('\n').pop());
+  ok(rowB.files.slice().sort().join(',') === row9.files.slice().sort().join(','), '倒序记账得到同一批路径集合');
+  ok(rowB.sig === row9.sig, '路径顺序不影响签名（排序后再算）', rowB.sig.slice(0, 8) + ' vs ' + row9.sig.slice(0, 8));
 }
 
 rmSync(root, { recursive: true, force: true });

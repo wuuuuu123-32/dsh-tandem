@@ -131,7 +131,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const first = r.observe(s);
   check('触发当轮就给即时提示', /已把最近/.test(String(first)), String(first).slice(0, 40));
   check('即时提示标明自动求援', /自动求援/.test(String(first)));
-  check('当轮不注入结论（还没回来）', !/不是用户说话/.test(String(first)));
+  check('当轮不注入结论（还没回来）', !/它的意见如下/.test(String(first)));
   await sleep(5);
   check('已发出求援', run.calls.length === 1, String(run.calls.length));
   const q = run.calls[0] || {};

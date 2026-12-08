@@ -98,6 +98,52 @@ await keysAgainstSchema('tandem_delegate', t =>
 await keysAgainstSchema('tandem_check', t => t.execute({ taskId: 'nope', checks: [{ cmd: 'echo hi' }] }, exec));
 await keysAgainstSchema('tandem_reject', t => t.execute({ taskId: 'nope' }, exec));
 
+// ⑧ 额度用满的拒绝分支（2026-12-08 补）：这条分支以前返回的 budget 少了 round / remaining、
+//    多了没声明的 historyText，宿主直接判 invalid output —— 「用满了」这句唯一的提示被吞掉，
+//    调用方只看到 missing required property，还以为上游超时。必须单独覆盖。
+{
+  const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'tandem-schema-budget-'));
+  fs.writeFileSync(path.join(root2, 'tandem.json'), '{}', 'utf8');
+  const tools2 = new Map();
+  apply(
+    { tools: { register: t => { tools2.set(t.name, t); return () => {}; } }, on: () => () => {} },
+    {
+      configFile: path.join(root2, 'tandem.json'),
+      stateDir: root2,
+      codexCommand: 'C:\\Windows\\System32\\where.exe',
+      workRoots: [root2],
+      reviewGuard: false,
+      autoRescue: false,
+      consultMaxRounds: 1,
+    },
+  );
+  const saved = new Map(tools);
+  for (const [k, v] of tools2) tools.set(k, v);
+  const exec2 = { agent: { session: 's:schema-budget' }, meta: { cwd: root2 }, name: 'tandem_consult' };
+  const args = { mode: 'review', phase: 'design', question: '结构探针：这一条只用来把任务级额度用满，不关心回答内容，验证拒绝分支的返回结构是否合 schema。', paths: [root2] };
+  // 第一轮：真的发出去（会失败，但把额度用掉）
+  await keysAgainstSchema('tandem_consult', t => t.execute(args, exec2));
+  // 第二轮：必然被「用满」拒绝 —— 这一条的返回值才是本用例的目标
+  const tool = tools.get('tandem_consult');
+  let rejected = null;
+  try { rejected = await tool.execute({ ...args, phase: 'delivery', question: '结构探针：这一条应当被额度拦下，只验证拒绝分支的返回结构是否合 schema。' }, exec2); } catch (e) { check('额度拒绝分支不抛错', false, String(e && e.message)); }
+  if (rejected) {
+    check('额度拒绝分支返回 ok:false', rejected.ok === false);
+    check('额度拒绝分支带 budget', !!rejected.budget);
+    check('额度拒绝分支 budget 有 round/remaining', Number.isInteger(rejected.budget.round) && Number.isInteger(rejected.budget.remaining),
+      JSON.stringify(rejected.budget));
+    const props = tool.output.schema.properties.budget.properties;
+    const extra = Object.keys(rejected.budget || {}).filter(k => !props[k]);
+    check('额度拒绝分支 budget 键全在 schema 里', extra.length === 0, '未声明: ' + extra.join(','));
+    const miss = Object.entries(props).filter(([k, s]) => s.required && rejected.budget[k] === undefined).map(([k]) => k);
+    check('额度拒绝分支 budget 必需字段齐全', miss.length === 0, '缺: ' + miss.join(','));
+  }
+  // 恢复
+  tools.clear();
+  for (const [k, v] of saved) tools.set(k, v);
+  fs.rmSync(root2, { recursive: true, force: true });
+}
+
 // ⑦ 静态核对：所有工具的 schema 里都不能出现「execute 会返回但 schema 没写」的已知项
 const statusSchema = Object.keys(tools.get('tandem_status').output.schema.properties);
 check('tandem_status schema 含 rework', statusSchema.includes('rework'), statusSchema.join(','));
