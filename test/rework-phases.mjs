@@ -309,3 +309,44 @@ test('M. v2 账本自动迁移到 v3（老记录改名 #t? 保留，不被静默
   // 新键也写进去了
   assert.ok(raw.sessions['s:legacy1#t12'], '新轮次的键必须存在');
 });
+
+// ───────────────────────────────────────────────────────────────────────────
+// 2026-12-08 会审（portdan）的第二、五条反例：
+//   ② 两层账本对同一次调用判定必须一致，否则「固定环节退、任务预算扣」，
+//      用户能在固定环节额度内反复重试、同时把任务预算烧光。
+//   ⑤ 退款不能把 rounds 历史（含 fp 路径指纹）一起丢掉 ——
+//      claimRework 的 same-as-last（同一份材料不许重问）靠它。
+// ───────────────────────────────────────────────────────────────────────────
+
+import { claimRound, recordRound, readBudget, taskKeyFor } from '../lib/budget.js';
+
+test('N. 同一次「没问出去」：两层账本必须同判（都退或都扣）', () => {
+  for (const [reason, refund] of [['timeout', false], ['invalid_answer', false], ['missing_env', true]]) {
+    const dir = sandbox();
+    const chain = ['s:rootN'];
+    const rk = claimRework(dir, { chain, turn: 3, phase: 'design', question: 'q' });
+    const key = taskKeyFor({ paths: ['a.js'] });
+    const bk = claimRound(dir, key, { maxRounds: 2 });
+    recordRework(dir, rk._ticket, { ok: false, verdicts: [], reason });
+    recordRound(dir, key, { ok: false, verdicts: [], at: bk.at, reason });
+    const rw = JSON.parse(readFileSync(reworkPath(dir), 'utf8')).sessions[rk._ticket.rootKey];
+    const reworkUsed = !!(rw && rw.phases && rw.phases.design);
+    const budgetUsed = (readBudget(dir).keys[key] || { rounds: [] }).rounds.length;
+    assert.equal(reworkUsed, !refund, reason + '：固定环节判定错了');
+    assert.equal(budgetUsed === 1, !refund, reason + '：任务预算判定错了');
+  }
+});
+
+test('O. 退款不丢 rounds 历史（fp 路径指纹还在，same-as-last 才能继续拦）', () => {
+  const dir = sandbox();
+  const chain = ['s:rootO'];
+  const r1 = claimRework(dir, { chain, turn: 3, phase: 'design', question: 'q1', paths: ['a.js'] });
+  recordRework(dir, r1._ticket, { ok: true, verdicts: ['pass'], ms: 10 });
+  const before = (JSON.parse(readFileSync(reworkPath(dir), 'utf8')).sessions[r1._ticket.rootKey].rounds || []).map(r => r.fp).filter(Boolean);
+  const r2 = claimRework(dir, { chain, turn: 3, phase: 'delivery', question: 'q2', paths: ['a.js'] });
+  recordRework(dir, r2._ticket, { ok: false, verdicts: [], reason: 'missing_env' });
+  const after = (JSON.parse(readFileSync(reworkPath(dir), 'utf8')).sessions[r2._ticket.rootKey].rounds || []).map(r => r.fp).filter(Boolean);
+  assert.ok(before.length > 0, '前置：第一轮要留下 fp');
+  assert.equal(after.length, before.length, 'fp 历史一条都不能少');
+  assert.equal(after[0], before[0]);
+});

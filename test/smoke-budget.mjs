@@ -241,15 +241,18 @@ test('并发：A 退款只撤 A 那一格，B 的 pending 原样保留', () => {
   assert.equal(rounds[0].pending, true, 'B 还没结算，仍是 pending');
 });
 
-test('传了 at 但账本里找不到：不退、也不误删别人的 pending', () => {
+test('传了 at 但账本里找不到：不退、不误删别人的 pending、也不凭空追加一条', () => {
   const dir = sandbox();
   const key = taskKeyFor({ paths: PATHS_A });
   const a = claimRound(dir, key, { maxRounds: 3 });
   const b = claimRound(dir, key, { maxRounds: 3 });
   const item = recordRound(dir, key, { ok: false, verdicts: [], ms: 100, at: '1999-01-01T00:00:00.000Z' });
   assert.equal(item.refunded, undefined, '不是我留的就不退');
+  // ❗2026-12-08 会审（portdan）第一条反例：凭证失效时若 push 一条新账，
+  //   「过期/被清理/手工改过的凭证」每调一次就多算一格 —— 额度被自己的失效凭证吃掉。
+  assert.equal(item.orphaned, true, '要如实标成「没落账」');
   const rounds = readBudget(dir).keys[key].rounds;
-  assert.equal(rounds.length, 3, '结果作为新账追加，原来两条 pending 不动');
+  assert.equal(rounds.length, 2, '不追加新账，原来两条 pending 原样不动');
   assert.ok(rounds.some(r => r.at === a.at) && rounds.some(r => r.at === b.at));
 });
 
@@ -313,4 +316,58 @@ test('进程根本没启动（missing_env / spawn_failed / budget_exhausted）�
 
 test('两处 NOT_STARTED_REASONS 必须一致（budget 与 consult 各有一份）', () => {
   assert.deepEqual([...NOT_STARTED_REASONS].sort(), [...CONSULT_NOT_STARTED].sort());
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 2026-12-08 会审（portdan，51171 ms，结论 fail）的五条反例，逐条锁成用例。
+// 它否掉的不是「退款这个主意」，是「实现里还有让额度白白流走的通道」。
+// ───────────────────────────────────────────────────────────────────────────
+
+test('凭证失效（陌生 at）不追加新账：否则每调一次就多算一格', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  claimRound(dir, key, { maxRounds: 3 });
+  claimRound(dir, key, { maxRounds: 3 });
+  const item = recordRound(dir, key, { ok: false, verdicts: [], at: '1999-01-01T00:00:00.000Z', reason: 'timeout' });
+  assert.equal(item.orphaned, true, '要如实标成「没落账」');
+  assert.equal(readBudget(dir).keys[key].rounds.length, 2, '一条新账都不许追加');
+});
+
+test('崩溃遗留的 pending 超过 PENDING_STALE_MS 不再占额度', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  const t0 = Date.parse('2026-12-08T00:00:00.000Z');
+  claimRound(dir, key, { maxRounds: 1, now: t0 });
+  assert.equal(claimRound(dir, key, { maxRounds: 1, now: t0 + 60 * 1000 }).allowed, false, '1 分钟内还在跑，占着');
+  assert.equal(claimRound(dir, key, { maxRounds: 1, now: t0 + 11 * 60 * 1000 }).allowed, true, '11 分钟还没写回 = 进程死了，放行');
+});
+
+test('跨进程并发认领：8 个独立进程拿到的 at 互不相同，账本一条不丢', async () => {
+  const { spawn } = await import('node:child_process');
+  const { writeFileSync } = await import('node:fs');
+  const { pathToFileURL } = await import('node:url');
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  const libUrl = pathToFileURL(join(process.cwd(), 'lib', 'budget.js')).href;
+  const worker = [
+    'import { claimRound } from ' + JSON.stringify(libUrl) + ';',
+    'const d = process.argv[2], k = process.argv[3];',
+    'const r = claimRound(d, k, { maxRounds: 99 });',
+    'console.log(JSON.stringify({ at: r.at, allowed: r.allowed }));',
+  ].join('\n');
+  const wf = join(dir, 'w.mjs');
+  writeFileSync(wf, worker, 'utf8');
+  const run = () => new Promise(res => {
+    const p = spawn(process.execPath, [wf, dir, key], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    p.stdout.on('data', c => { out += c; });
+    p.on('close', () => res(out.trim().split('\n').pop()));
+  });
+  const results = await Promise.all(Array.from({ length: 8 }, run));
+  const ats = results.map(r => { try { return JSON.parse(r).at; } catch { return null; } }).filter(Boolean);
+  assert.equal(ats.length, 8, '8 个进程都要认领成功');
+  assert.equal(new Set(ats).size, 8, 'at 必须两两不同（否则 recordRound 会认错人）');
+  const rounds = readBudget(dir).keys[key].rounds;
+  assert.equal(rounds.length, 8, '账本一条都不能丢（丢更新就是没锁）');
+  assert.equal(new Set(rounds.map(r => r.at)).size, 8);
 });

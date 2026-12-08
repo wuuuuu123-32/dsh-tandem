@@ -650,6 +650,7 @@ export function apply(ctx, pluginConfig = {}) {
               // ❗2026-12-08：退款分支会返回这两项，而这里是 additionalProperties:false ——
               // 不声明就会重演「运行时返回了、schema 没写、宿主判违规」那个坑（第 18 轮会审同样的问题）。
               refunded: { type: 'boolean', description: '这次上游没跑起来（零判定），额度已退回' },
+              orphaned: { type: 'boolean', description: '认领凭证已失效（账本被重置 / 清窗 / 手工改过），这次结果没写进账本，额度按原样不动' },
               note: { type: 'string' },
             },
           },
@@ -1083,17 +1084,28 @@ export function apply(ctx, pluginConfig = {}) {
       // ❗2026-12-08：`recordRound` / `recordRework` 在「上游根本没跑起来、一个判定都没拿到」时
       // 会把这次认领撤销（额度还回去）。返回给调用方的 used/remaining 必须跟着变，
       // 否则人看到的还是「已经用掉两轮」，于是以为被闸门卡死、转头去手工改账本 —— 那才是真正的坏结果。
-      const budgetView = (rec) => (rec && rec.refunded
-        ? {
-          key: budgetKey,
-          round: budget.round,
-          used: budget.used,
-          maxRounds: budget.maxRounds,
-          remaining: Math.min(budget.maxRounds, budget.remaining + 1),
-          refunded: true,
-          note: '这次上游没跑起来（零判定），任务级额度已退回，可以再问。',
+      const budgetView = (rec) => {
+        // ❗凭证失效（账本被 reset / prune / 手工改过）：这次结果没写进账本，
+        //   既不能报「扣了一轮」也不能报「退了」，如实告诉调用方它没落账。
+        if (rec && rec.orphaned) {
+          return {
+            key: budgetKey, round: budget.round, used: budget.used, maxRounds: budget.maxRounds,
+            remaining: budget.remaining, orphaned: true,
+            note: '这次结果没能写进任务级账本（认领凭证已失效：账本被重置、被 24 小时窗口清掉，或手工改过）。额度按原样不动；调用记录仍在 consult-history.jsonl。',
+          };
         }
-        : { key: budgetKey, round: budget.round, used: budget.used + 1, maxRounds: budget.maxRounds, remaining: budget.remaining });
+        return rec && rec.refunded
+          ? {
+            key: budgetKey,
+            round: budget.round,
+            used: budget.used,
+            maxRounds: budget.maxRounds,
+            remaining: Math.min(budget.maxRounds, budget.remaining + 1),
+            refunded: true,
+            note: '这次上游没跑起来（零判定），任务级额度已退回，可以再问。',
+          }
+          : { key: budgetKey, round: budget.round, used: budget.used + 1, maxRounds: budget.maxRounds, remaining: budget.remaining };
+      };
       const reworkView = (rec) => ({
         phase: String(rework.phase || ''),
         used: rework.used,
@@ -1120,7 +1132,7 @@ export function apply(ctx, pluginConfig = {}) {
         });
         const parRound = recordRound(cfg.stateDir, budgetKey, { ok: par.ok, verdicts: par.verdicts || [], reviewId: par.reviewId, ms: par.ms, at: budget.at, reason: par.reason });
         // 返工轮记账：并行分支的 verdicts 是 [{judge, verdict}] 形状，recordRework 会拆出 verdict。
-        const parRework = recordRework(cfg.stateDir, reworkClaim, { ok: par.ok, verdicts: reworkVerdicts(par.verdicts), ms: par.ms });
+        const parRework = recordRework(cfg.stateDir, reworkClaim, { ok: par.ok, verdicts: reworkVerdicts(par.verdicts), ms: par.ms, reason: par.reason });
         return {
           ...par,
           mode,
@@ -1179,6 +1191,9 @@ export function apply(ctx, pluginConfig = {}) {
           ok: dual.some(d => d && d.ok),
           verdicts: dual.every(d => d && d.ok) ? ['pass'] : (dual.some(d => d && d.ok) ? ['unclear'] : ['fail']),
           ms: Math.max(0, ...dual.map(d => d.ms)),
+          // ❗双跑没有单一 reason，这里必须给一个「不是白名单」的值，否则 recordRework
+          //   会退回旧判据（零判定即退款），与 recordRound 的 reason:'unknown' 不一致。
+          reason: dual.every(d => d && d.ok) ? null : 'unknown',
         });
         return {
           ok: bothOk,
@@ -1241,6 +1256,7 @@ export function apply(ctx, pluginConfig = {}) {
         ok: res.ok,
         verdicts: reworkVerdicts(res.verdicts || (res.verdict ? [res.verdict] : [])),
         ms: res.ms,
+        reason: res.reason,
       });
       // 不用 undefined 占位：快照要求无损 JSON，缺键比 undefined 安全。
       return {

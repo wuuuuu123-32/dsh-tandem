@@ -1,5 +1,45 @@
 # 变更记录
 
+## 0.9.10 — 2026-12-08
+
+### 会审（portdan，51171 ms）判 fail，五条反例全部成立并逐条修掉
+
+这次是真·会审：`provider: "portdan"` 钉死 + `timeoutMs: 300000`，返回 `ok: true`、`conclusion: "fail"`。它否掉的不是「退款这个主意」，是「实现里还有让额度白白流走的通道」。
+
+| # | 反例（原文要点） | 修法 |
+|---|---|---|
+| ① | 带 `at` 的失效凭证**仍可能新增一条扣额度记录**：`idx` 为 -1 时不进退款分支，随后照样 `rounds.push(item)` | 传了 `at` 却找不到 → **不写账本**，返回 `{ orphaned: true }`；`budgetView` 如实显示「这次结果没能写进账本」，额度按原样不动 |
+| ② | **两层账本对同一次调用判定相反**：`rework.js` 判「零判定 + ok:false」，`budget.js` 判 reason 白名单 → 同一次 `timeout` 固定环节退、任务预算扣 | `recordRework` 改用**同一个** `NOT_STARTED_REASONS`（从 `budget.js` import），三处调用点补传 `reason` |
+| ③ | 崩溃遗留的 pending **没有清理或过期机制**，反复崩溃可让额度无法恢复 | 新增 `PENDING_STALE_MS = 10 分钟`，`prune()` 里把超期仍 pending 的记录直接排除 |
+| ④ | `at` 的唯一性**不覆盖跨进程**：两个独立进程同时读、同时选同一毫秒仍会撞 | 抽出 `lib/lock.js`，`budget.js` 的 `claimRound` / `recordRound` / `releaseRound` 全部持锁读改写（原来只有 `rework.js` 有锁） |
+| ⑤ | `refundClaim` 的 `delete db.sessions[k]` 会连 `rounds` 历史一起丢，`fp` 没了 → `same-as-last` 失效 | 改成「`phases` 与 `rounds` **都空**才整条删」 |
+
+### 反例 ② 为什么最严重
+
+两层是 **AND** 关系：任何一层拒绝就发不出去。判定不一致时，用户可以在「固定环节已退款」的那一层反复重试，每试一次就把任务预算烧掉一格 —— 而任务预算是 24 小时窗口，烧完当天就没法再问。这不是多花钱，是**额度机制被自己的两个副本互相拆台**。
+
+修法不是「统一成一个笼统判据」，而是让两边**引用同一份白名单**。`test/rework-phases.mjs` 的 N 组用例直接对同一次调用同时调两层，断言两者结论必须一致。
+
+### 反例 ④：`lib/budget.js` 一直没锁
+
+原来只做「写临时文件再 rename」—— 那只保证「读到的文件是完整的」，**不保证「读-改-写」原子**。`stateDir` 固定 `~/.dsh/tandem-state`，桌面端进程与 headless 会话进程共享同一份账本，所以这是真实窗口。
+
+抽出 `lib/lock.js`（`lockFile` / `unlockFile`，`O_CREAT|O_EXCL` + 自旋 + 残留清理），`rework.js` 与 `budget.js` 共用。**拿不到锁一律 fail-closed**：`claimRound` 返回 `{ allowed: false, reason: 'locked' }`，`recordRound` 返回 `{ unwritten: true }` —— 争锁超时还继续无锁写，等于没加锁。
+
+### 测试
+
+- `test/smoke-budget.mjs` 23 → 26：陌生 `at` 不追加新账 / pending 10 分钟过期放行 / **跨进程并发认领 8 个进程**
+- `test/rework-phases.mjs` 15 → 17：两层同判（`timeout` / `invalid_answer` / `missing_env` 三档）/ 退款不丢 `fp` 历史
+- 跨进程那条用例起 8 个 `node` 子进程真并发，断言「返回的 `at` 两两不同 + 账本一条不丢」—— 没有锁时它必红
+
+`npm test` exit 0：ALL PASS (58) / 通过 39 / EDGE ALL PASS / ALL PASS 30/30 / pass 26 / pass 5 / pass 17 / pass 4 / 通过 20 / 通过 16 / 通过 17。
+
+### 仍未修（已知局限）
+
+- `tandem_reject` 的 `ticket.rounds` 在 `runOne` 返回后无条件 `+1`，spawn 失败也吃掉驳回额度。
+- `lib/rescue.js` 的 `fire()` 在发问**之前**就 `st.fired += 1`，上游失败从不回退。
+- `lib/consult.js` 的 `claimPortdanDay` 一族已成死代码（`planStages` 不再调用），保留只为历史兼容。
+
 ## 0.9.9 — 2026-12-08
 
 ### 独立复核（第二个 reviewer）指出的两处，都是真缺陷
