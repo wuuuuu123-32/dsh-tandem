@@ -21,7 +21,7 @@
 //   B. 同一轮同一阶段第二次 → phase-used 拒绝，且**不消耗对方那格**
 //   C. phase 缺失 / 拼错 / 大小写混写 → bad-phase 拒绝，**不消耗任何额度**
 //   D. 大小写与空白要容错（"Design"、" delivery " 都认）
-//   E. fail 判定不返还额度（recordRework 之后仍是 phase-used）
+//   E. fail 判定不返还额度（recordRework 之后仍是 phase-used）`r`n//   E2. 一次判定都没拿到（上游整体失败）→ 额度还回来（2026-12-08 会审反例）`r`n//   E3. 退款只退自己那一格（at 对不上就不动）
 //   F. 子代理不能拿新额度（同一轮、链上任何一代用过就拒绝）
 //   G. 账本损坏 → corrupt-state 拒绝（fail-closed，不能静默当成零次）
 //   H. 旧格式（version 1 = 返工轮计数）→ 明确拒绝，不当成空账本
@@ -122,6 +122,40 @@ test('E. fail 判定不返还额度', () => {
   // unclear 一样不返还
   round(dir, { chain, turn: 5, phase: 'delivery', question: 'q-delivery', ok: true, verdicts: ['unclear'] });
   assert.equal(claimRework(dir, { chain, turn: 5, phase: 'delivery', question: 'q-delivery-again' }).reason, 'phase-used');
+});
+
+test('E2. 一次判定都没拿到（上游整体失败）→ 额度还回来', () => {
+  const dir = sandbox();
+  const chain = ['s:root5b'];
+
+  // 模拟 empty_response / timeout / missing_env：ok:false 且没有任何 verdict
+  const c = claimRework(dir, { chain, turn: 6, phase: 'delivery', question: 'q1' });
+  assert.equal(c.allowed, true);
+  const r = recordRework(dir, c._ticket, { ok: false, verdicts: [], ms: 1035 });
+  assert.equal(r.refunded, true, '没拿到判定时必须撤销认领');
+
+  const again = claimRework(dir, { chain, turn: 6, phase: 'delivery', question: 'q2' });
+  assert.equal(again.allowed, true, '额度该还回来 —— 上一轮什么都没审成');
+  assert.equal(again.reason, 'ok');
+
+  // 反面：拿到了判定（哪怕是否决）就必须仍然扣着
+  recordRework(dir, again._ticket, { ok: true, verdicts: ['fail'], ms: 500 });
+  assert.equal(claimRework(dir, { chain, turn: 6, phase: 'delivery', question: 'q3' }).reason, 'phase-used');
+});
+
+test('E3. 退款只退自己那一格（别人后来写过就不动）', () => {
+  const dir = sandbox();
+  const chain = ['s:root5c'];
+  const c = claimRework(dir, { chain, turn: 7, phase: 'design', question: 'q' });
+  // 伪造「别人在这之后覆盖过这一格」：直接改账本里的 at
+  const raw = JSON.parse(readFileSync(reworkPath(dir), 'utf8'));
+  const key = Object.keys(raw.sessions).find(k => k.includes('root5c'));
+  raw.sessions[key].phases.design.at = '1999-01-01T00:00:00.000Z';
+  writeFileSync(reworkPath(dir), JSON.stringify(raw), 'utf8');
+
+  const r = recordRework(dir, c._ticket, { ok: false, verdicts: [], ms: 10 });
+  assert.equal(r.refunded, undefined, 'at 对不上 → 不许删别人的记录');
+  assert.equal(claimRework(dir, { chain, turn: 7, phase: 'design', question: 'q2' }).reason, 'phase-used');
 });
 
 test('F. 子代理不能拿新额度（同一轮、链上任何一代用过就拒绝）', () => {

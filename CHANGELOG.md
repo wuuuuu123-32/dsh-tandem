@@ -28,6 +28,23 @@
 
 `runConsult()` 里三处 `if (stage.dailyPick)`（预算不足分支、`last.notStarted` 分支、启动后标记分支）与 `let dailyPickUsed`。`claimPortdanDay` / `portdanDayUsed` / `releasePortdanDay` / `markPortdanStarted` / `prunePortdanDays` **函数本身保留**（历史兼容，函数级测试 a2/a4 仍覆盖）。
 
+#### 会审逼出来的一条真缺陷：没拿到判定却照样扣额度
+
+发版前把改动送审（portdan，80723 ms），结论是「不能直接采纳」，第一条反例：
+
+> 「portdan 两次出现 empty_response、超时或短暂 5xx，若这些结果进入 fail/phase-used 路径，本轮额度被耗尽且默认不会尝试 aisz。」
+
+它说对了，而且比它说的更糟 —— 这是一条**注释与实现相反**的老缺陷：`index.js` 里写着「上游整体失败（ok:false 且没有声明判定）时 recordRework 不扣额度」，但 `recordRework` 里根本没有这条判断。实测（`test/_probe_budget.mjs`）：claim → `recordRework(ok:false, verdicts:[])` → 再 claim 返回 `phase-used`。2026-12-07 与 12-08 两次 `missing_env` 失败，就是这么白吃掉额度的。
+
+修法：`recordRework` 在「一个判定都没有且 ok 为假」时调 `refundClaim()` 撤销认领。撤销只删「确实是这次 claim 留下的那一格」（比对 `at` 时间戳），别人后来覆盖过就不动 —— 宁可少退一次额度，也不抹掉别人真实跑过的记录。拿到 fail / unclear 判定仍然扣着（那才是要拦的动作）。
+
+用例：`test/rework-phases.mjs` 的 E2（失败退款 + 拿到判定仍扣）与 E3（`at` 对不上不退）。
+
+#### 另外两处按会审意见收紧
+
+- **`readProviderState` 不再用旧 marker 反推 `lastPortdanDay`**：原来 `if (portdanDayUsed(base)) out.lastPortdanDay = localDay()`，而 `planStages` 已不再 claim、`prunePortdanDays` 只在 claim 内部调用 → 本机那 8 个 `portdan-used-2026-12-0X.json` 会让这个字段永远显示成今天，展示字段变成假话。现在只认 `portdan-used.json` 里真写着的 day。
+- **`provider` 的语义写进工具描述与 README**：它只决定谁打头，不构成「只问这一家」的边界。`provider:'portdan'` + `failover:true` 与不传 provider + `failover:true` 最终请求集合完全相同。
+
 #### 代价（写清楚，不是漏配）
 
 - **全部按量计费**：没有免费额度兜底了。portdan 的 key 失效时会审直接失败，不会自动滑到别的后端。

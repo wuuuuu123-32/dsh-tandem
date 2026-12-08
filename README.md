@@ -416,7 +416,7 @@ DEFAULT_JUDGES = ['portdan']            # v0.9.0
 | 默认（不传 `provider`、不传 `failover`） | `portdan` × 2 |
 | `failover:true` | `portdan` × 2 → `aisz`（gpt-6.1-terra）× 1 |
 | 显式传 `provider:'portdan'` | 与默认完全同形（**不会因为「显式指定」反而更弱**） |
-| `provider:'portdan'` + `failover:true` | 与不传 provider + `failover:true` 完全同形 |
+| `provider:'portdan'` + `failover:true` | 与不传 provider + `failover:true` 完全同形 —— **`provider` 只决定谁打头，不是「只问这一家」的边界** |
 | `provider:'aisz'` + `failover:true` | `aisz` × 2 → `portdan` × 1（让位者不是写死的 portdan） |
 | `failover:false` | 与默认完全一致（三态塌成两态） |
 
@@ -426,7 +426,14 @@ DEFAULT_JUDGES = ['portdan']            # v0.9.0
 
 **代价要写清楚**：所有会审现在都按量计费，没有免费额度兜底。这是明知的选择，不是漏配。如果哪天 portdan 的 key 失效，会审会直接失败 —— 不会自动滑到别的后端。
 
-**额度风险（比改之前更尖锐）**：`lib/rework.js` 的规则是「判定是 fail 还是 pass 都算已用」，同 phase 再认领直接 `phase-used`，额度不退（`resetRework` 只能整键清）。改之前要 5 次尝试才失败，现在 2 次就失败，所以**上游一旦抖动，本轮那道会审额度就被吃掉了**。看到 `ok:false` + `reason:"empty_response"` 时先看 `consult-history.jsonl` 里的 `attempts`，别急着再调一次。
+**额度怎么算（2026-12-08 会审反例后修正）**：`lib/rework.js` 里有两条不同规则，别再混：
+
+- **拿到判定**（pass / fail / unclear）→ 算「已用」，额度不复原。这正是要治的病：拿 fail 就改写措辞重问，等于无限次免费重试。
+- **一次判定都没拿到**（上游整体失败：`empty_response` / `timeout` / `auth_failed` / `missing_env` / `spawn_failed`）→ `recordRework` **撤销这次认领、把额度还回来**。
+
+第二条是这次会审（portdan，80723 ms）逼出来的。原实现只有第一条，而 `index.js` 的注释却写着「上游整体失败时 recordRework 不扣额度」——**注释与实现相反**。实测（`test/_probe_budget.mjs`）：claim → `recordRework(ok:false, verdicts:[])` → 再 claim 返回 `phase-used`，额度确实被吃掉了。后果在默认链收窄到单家后被放大：以前要 5 次尝试才失败，现在 2 次就失败，上游抖一下（或本机 key 没配）就白丢本轮那道会审额度 —— 那不是「成本变高」，是「没拿到任何意见却被记成已审」，与额度的存在目的正好相反。
+
+撤销只删「确实是这次 claim 留下的那一格」（比对 `at` 时间戳）：别人后来覆盖过这一格就什么都不删，宁可少退一次额度也不抹掉别人真实跑过的记录。用例 E2 / E3 钉住这两条。
 
 **每天一次 portdan 的规则已取消**：`claimPortdanDay` / `portdanDayUsed` / `releasePortdanDay` / `markPortdanStarted` 这些函数**还在**（历史兼容，函数级测试仍覆盖），但 `planStages` 不再调用它们，日期不再参与决策。`portdan-used-*.json` 与 `lastPortdanDay` 只作展示，`tandem_status` 里标着 `legacyFieldsNote`。
 
