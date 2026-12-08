@@ -13,13 +13,16 @@ import { join } from 'node:path';
 import {
   claimRound,
   recordRound,
+  releaseRound,
   taskKeyFor,
   readBudget,
   resetBudget,
   budgetPath,
   DEFAULT_MAX_ROUNDS,
   DEFAULT_WINDOW_MS,
+  NOT_STARTED_REASONS,
 } from '../lib/budget.js';
+import { NOT_STARTED_REASONS as CONSULT_NOT_STARTED } from '../lib/consult.js';
 
 function sandbox() {
   const dir = mkdtempSync(join(tmpdir(), 'tandem-budget-'));
@@ -257,4 +260,57 @@ test('不传 at 的旧调用方仍按「最后一个 pending」工作', () => {
   const item = recordRound(dir, key, { ok: false, verdicts: [], ms: 50 });
   assert.equal(item.refunded, true);
   assert.equal(readBudget(dir).keys[key], undefined);
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 2026-12-08 独立复核（第二个 reviewer）指出的两处，都采纳：
+//   ① releaseRound 还是旧判据（只 pop 最后一个 pending），并发下会退掉别人的格子；
+//   ② 「失败」不等于「没问出去」—— invalid_answer / timeout 都是上游真的被调了、
+//      钱和时间都花了，只是回答不能用。按 ok:false 一刀切退款 = 开免费重试的口子。
+// ───────────────────────────────────────────────────────────────────────────
+
+test('releaseRound 也按 at 精确匹配，不会退掉别人的 pending', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  const a = claimRound(dir, key, { maxRounds: 3 });
+  const b = claimRound(dir, key, { maxRounds: 3 });
+  assert.equal(releaseRound(dir, key, { at: a.at }), true);
+  const rounds = readBudget(dir).keys[key].rounds;
+  assert.equal(rounds.length, 1, '只退 A');
+  assert.equal(rounds[0].at, b.at, '留下的必须是 B');
+});
+
+test('releaseRound 传陌生 at：一个都不退', () => {
+  const dir = sandbox();
+  const key = taskKeyFor({ paths: PATHS_A });
+  claimRound(dir, key, { maxRounds: 3 });
+  claimRound(dir, key, { maxRounds: 3 });
+  assert.equal(releaseRound(dir, key, { at: '1999-01-01T00:00:00.000Z' }), false);
+  assert.equal(readBudget(dir).keys[key].rounds.length, 2, '别人的 pending 一条都不能动');
+});
+
+test('上游真的被调过但回答不能用（invalid_answer / timeout）：照扣，不退', () => {
+  for (const reason of ['invalid_answer', 'timeout', 'empty_response', 'rate_limited', 'no_balance']) {
+    const dir = sandbox();
+    const key = taskKeyFor({ paths: PATHS_A });
+    claimRound(dir, key, { maxRounds: 2 });
+    const item = recordRound(dir, key, { ok: false, verdicts: [], reason });
+    assert.equal(item.refunded, undefined, reason + ' 是「问过了但答案不能用」，必须扣');
+    assert.equal(readBudget(dir).keys[key].rounds.length, 1, reason + ' 要留在账上');
+  }
+});
+
+test('进程根本没启动（missing_env / spawn_failed / budget_exhausted）：退', () => {
+  for (const reason of ['missing_env', 'spawn_failed', 'budget_exhausted']) {
+    const dir = sandbox();
+    const key = taskKeyFor({ paths: PATHS_A });
+    claimRound(dir, key, { maxRounds: 2 });
+    const item = recordRound(dir, key, { ok: false, verdicts: [], reason });
+    assert.equal(item.refunded, true, reason + ' 上游一次都没被调用，额度该还');
+    assert.equal(readBudget(dir).keys[key], undefined, reason + ' 退光后不留空壳');
+  }
+});
+
+test('两处 NOT_STARTED_REASONS 必须一致（budget 与 consult 各有一份）', () => {
+  assert.deepEqual([...NOT_STARTED_REASONS].sort(), [...CONSULT_NOT_STARTED].sort());
 });

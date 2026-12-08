@@ -1,5 +1,39 @@
 # 变更记录
 
+## 0.9.9 — 2026-12-08
+
+### 独立复核（第二个 reviewer）指出的两处，都是真缺陷
+
+0.9.8 发布后另起一个独立复核，它给出的结论是「不能原样采纳」，两条反例都成立：
+
+**① `releaseRound` 没跟着 `at` 一起修。** `recordRound` 已经按认领凭证精确匹配了，但 `releaseRound`（第 2 层闸拒绝时调用）还是「只 pop 最后一个 pending」。并发下 A 认领 → B 认领 → A 被拒 → **退掉的是 B 的额度**。已按 `at` 精确匹配；传陌生 `at` 时一个都不退；退空时删键不留空壳。
+
+**② 「失败」不等于「没问出去」—— 这是比并发更严重的一条。** 0.9.7/0.9.8 的退款判据是「零判定 + `ok:false`」，但 `invalid_answer` 有一支是**模型真的给了 answer、只是缺四段之一**（`consult.js:1173-1177` 保留了 `out.answer`），`timeout` 也可能日志里已有完整回答。按 `ok:false` 一刀切退款，等于「问到一个不合规的回答就免费重来」——而那恰恰是这套额度要拦的动作。
+
+判据改成 reason 白名单：
+
+| reason | 退？ | 为什么 |
+|---|---|---|
+| `missing_env` / `spawn_failed` / `budget_exhausted` | **退** | 进程根本没启动，上游一次都没被调用，这次会审等于没发生 |
+| `timeout` / `empty_response` / `invalid_answer` / `rate_limited` / `no_balance` / `unknown` | **不退** | 上游真的被调了、钱和时间都花了，只是回答不能用 |
+
+调用方没传 `reason` 时退回旧判据（零判定 + `ok:false`），旧调用方行为不变。
+
+`lib/budget.js` 与 `lib/consult.js` 各有一份 `NOT_STARTED_REASONS`（后者给调度用、前者给记账用），`test/smoke-budget.mjs` 有一条用例专门比对两者一致 —— 两份白名单漂移过一次的话，退款行为就会在两层之间打架。
+
+### 测试
+
+`test/smoke-budget.mjs` 18 → 23：releaseRound 并发精确 / 陌生 at 不退 / 五种「问过了但答案不能用」照扣 / 三种「没启动」退 / 两处白名单一致。
+
+`npm test` exit 0。
+
+### 仍未修（已知，写在 README 的「已知局限」里）
+
+- `tandem_reject` 的 `ticket.rounds` 在 `runOne` 返回后无条件 `+1`，spawn 失败也吃驳回额度，无退款路径。
+- `lib/rescue.js` 的 `fire()` 在发问**之前**就 `st.fired += 1`，上游失败只写 pending 文案、从不回退。
+- `lib/budget.js` 没有文件锁（`rework.js` 有 `lockDb`）。跨进程并发（桌面端 + headless 会话共享同一个 `stateDir`）存在 lost update 风险。单进程内 `claimRound`/`recordRound` 全同步、不会交错，所以影响面有限。
+
+---
 ## 0.9.7 — 2026-12-08
 
 ### 同一个缺陷的第二处副本：任务级轮次预算也会被「没跑起来」吃掉
