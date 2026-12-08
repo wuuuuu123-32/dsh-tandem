@@ -438,7 +438,7 @@ DEFAULT_JUDGES = ['portdan']            # v0.9.0
 - **拿到判定**（pass / fail / unclear）→ 算「已用」，额度不复原。这正是要治的病：拿 fail 就改写措辞重问，等于无限次免费重试。
 - **一次判定都没拿到**（上游整体失败：`empty_response` / `timeout` / `auth_failed` / `missing_env` / `spawn_failed`）→ **撤销这次认领、把额度还回来**（`recordRework` 的 `refundClaim` / `recordRound` 的退款分支）。
 
-第二条是这次会审（portdan，80723 ms）逼出来的。原实现只有第一条，而 `index.js` 的注释却写着「上游整体失败时 recordRework 不扣额度」——**注释与实现相反**。实测：claim → `recordRework(ok:false, verdicts:[])` → 再 claim 返回 `phase-used`，额度确实被吃掉了。后果在默认链收窄到单家后被放大：以前要 5 次尝试才失败，现在 2 次就失败，上游抖一下（或本机 key 没配）就白丢本轮那道会审额度 —— 那不是「成本变高」，是「没拿到任何意见却被记成已审」，与额度的存在目的正好相反。
+第二条是这次会审（portdan，80723 ms）逼出来的。**但 0.9.10 又改了一次判据**：原来写的是「上游整体失败」六个字，实现里落成了 `ok:false + 零判定`，而 `invalid_answer` / `timeout` 其实是**上游真被调了、钱和时间都花了，只是回答不能用** —— 按 `ok:false` 一刀切退款，等于「问到一份不合规的回答就免费重来」，那恰恰是这套额度要挡的动作。现在只认一份白名单 `NOT_STARTED_REASONS = {missing_env, spawn_failed, budget_exhausted}`：进程根本没起来才退。原实现只有第一条，而 `index.js` 的注释却写着「上游整体失败时 recordRework 不扣额度」——**注释与实现相反**。实测：claim → `recordRework(ok:false, verdicts:[])` → 再 claim 返回 `phase-used`，额度确实被吃掉了。后果在默认链收窄到单家后被放大：以前要 5 次尝试才失败，现在 2 次就失败，上游抖一下（或本机 key 没配）就白丢本轮那道会审额度 —— 那不是「成本变高」，是「没拿到任何意见却被记成已审」，与额度的存在目的正好相反。
 
 `recordRound` 那处是**同一个缺陷的第二处副本**（v0.9.7 修）：0.9.6 只修了返工轮那层，修完当场又踩了一次 —— 两次 `missing_env` 在 673 毫秒内失败，各占一格任务级额度，之后这个任务 24 小时内再也问不了。判据同样是三条同时满足：`ok === false`（显式假，`null` 不退）+ 零判定 + 确实存在本次认领的 pending 占位。
 
@@ -452,7 +452,21 @@ DEFAULT_JUDGES = ['portdan']            # v0.9.0
 
 **`tokenfuture` 仍然可以显式用**：`provider:'tokenfuture'` 照旧，`tf-exhausted.json` 的 24 小时退避也照旧对它生效（`no_balance` 只对它写）。只是它不再出现在任何默认链上。
 
+**跨进程并发（v0.9.10）**：`~/.dsh/tandem-state` 是桌面端进程与 headless 会话**共享**的。`lib/budget.js` 原来没有锁，只靠「写临时文件再 rename」——那只保证读到的文件完整，**不保证「读-改-写」原子**。两个进程同时认领时可能生成同一个 `at`（凭证就废了），也可能互相覆盖丢更新。现在与 `rework.js` 共用 `lib/lock.js`（`O_CREAT|O_EXCL` + 自旋 + 残留清理），`claimRound` / `recordRound` / `releaseRound` 全程持锁。**拿不到锁一律 fail-closed**：认领返回 `{allowed:false, reason:'locked'}`，记账返回 `{unwritten:true}` —— 争锁超时还继续无锁写，等于没加锁。
+
 **每家自带 base_url**：Codex 侧用 `-c model_providers.<name>.base_url=... / .env_key=... / .wire_api=responses` 传进去，不依赖 `~/.codex/config.toml` 里有没有声明。旧版靠全局配置，换台机器装插件就会静默走错网关或者直接 404。
+
+## 已知局限（2026-12-08）
+
+会审（portdan）在 0.9.10 那轮列出的三条，这轮没修，都写在这里而不是藏起来：
+
+| 位置 | 问题 | 后果 |
+|---|---|---|
+| `index.js` 的 `tandem_reject` | `ticket.rounds` 在 `runOne` 返回后无条件 `+1` | spawn 失败也吃掉 2 轮驳回额度中的 1 轮，账本在 `lib/tickets.js` |
+| `lib/rescue.js` 的 `fire()` | `st.fired += 1` 在发问**之前** | 上游失败只写 pending 文案、从不回退，`rescueMaxPerSession=3` 会被 3 次抖动吃光 |
+| `lib/consult.js` 的 `claimPortdanDay` 一族 | `planStages` 已不再调用，成了死代码 | 无功能影响，只占代码；保留是为历史账本兼容 |
+
+前两条与已修的三处是同一个病根（「没拿到结果」和「拿到了但结果不好」混为一谈）。没在这轮修，是因为它们都不在会审 `paths` 覆盖范围内 —— 改没被审过的文件，等于让会审的结论对不上代码。
 
 ## 失败自动换后端（v0.6.0）
 
