@@ -498,6 +498,14 @@ Codex 需要 `PORTDAN_API_KEY`。插件在**加载时**若发现环境变量缺�
 - `tandem_consult` 用 `read-only` 沙箱，它物理上改不了文件——这是刻意的。
   代价：Windows 上 `read-only` 沙箱会把**读取也拦住**（`exec_command ... rejected: blocked by policy`，连 cwd 里的文件都读不到），`cwd` 参数因此在本机不起作用。要让 Codex 会审一个真实项目，就把关键文件的内容拼进 `context` 传给它——实测这样效果正常。这个怪癖只在 Windows 的 Codex 沙箱上出现。
 
+### 额度账本的三个已知缺口（v0.9.9 记下，未修）
+
+- **`tandem_reject` 的驳回轮次不退款**：`index.js` 在 `runOne` 返回后无条件 `ticket.rounds = round + 1`，spawn 失败、缺 env、空跑一样吃掉 2 轮驳回额度中的 1 轮。
+- **`lib/rescue.js` 的 `fire()` 先计数后发问**：`st.fired += 1` 在调上游之前执行，失败只写 pending 文案、从不回退，`rescueMaxPerSession=3` 会被 3 次抖动吃光。
+- **`lib/budget.js` 没有文件锁**（`lib/rework.js` 有 `lockDb`）。`writeFileSync(tmp) + renameSync` 只保证读到的文件完整，不保证读-改-写原子。`stateDir` 是固定的 `~/.dsh/tandem-state`，桌面端与 headless 会话是两个进程共享同一账本 → 跨进程并发有 lost update 风险。单进程内 `claimRound` / `recordRound` 全同步、不会交错，所以影响面有限。
+
+另外 `tandem_status` 只输出 `rework`（固定环节闸），**不展示 `consult-budget.json` 里任务级还剩几轮**——想知道还剩几轮得自己读文件。`tandem_consult` 的返回值里带 `budget.used / remaining`，单次调用够用。
+
 ### 与 Codex 0.163 的兼容性（2026-10-18）
 
 - **必须 `--disable multi_agent`**：0.163 默认开启多 agent 协作工具，非交互 `exec` 下模型会调用 `collab wait`（等待一个不存在的子线程）然后永久挂起。实测一条 2K 字符的评审 prompt 挂 172 秒无输出；关掉后 27 秒正常返回。
