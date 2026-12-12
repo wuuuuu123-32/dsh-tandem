@@ -13,8 +13,8 @@ function check(name, cond, detail = '') {
 
 // ① 默认集合
 check('DEFAULT_JUDGES 只有一家', DEFAULT_JUDGES.length === 1, JSON.stringify(DEFAULT_JUDGES));
-check('默认那家是 portdan / gpt-6.1-sol',
-  DEFAULT_JUDGES[0] === 'portdan' && CONSULT_PROVIDERS.portdan.model === 'gpt-6.1-sol',
+check('默认那家是 portdan / gpt-6.x-sol',
+  DEFAULT_JUDGES[0] === 'portdan' && /^gpt-6\.[0-9]+-sol$/.test(CONSULT_PROVIDERS.portdan.model),
   CONSULT_PROVIDERS[DEFAULT_JUDGES[0]]?.model);
 
 // ② 复刻 index.js 的 wantParallel + singleJudge 判定（原样抄逻辑，不调私有函数）。

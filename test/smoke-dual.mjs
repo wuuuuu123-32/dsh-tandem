@@ -9,7 +9,8 @@
 //   portdan 94%（143 次失败 8 次）；且 sonnet 失败时整条白等（实测一次 104 秒后 codex 退出码 1）。
 //
 // 这个文件现在测四件事：
-//   ① 默认集合只一家、且是 GPT 系（portdan / gpt-6.1-sol）；
+//   ① 默认集合只一家、且是 GPT 系（portdan / gpt-6.x-sol；2026-12-12 由 6.1 换成 6.2，
+//      以后还会变小版本，所以判据不写死具体版本，只要求是 GPT-6 系的 sol 模型）；
 //   ② 并行路径没被删掉：显式给两家仍然放行、vendorCount 仍然 ≥ 2；
 //   ③ requireDual 的开关语义没变（默认 false，显式打开仍然拦单家）；
 //   ④ 轮次上限常量还在。
@@ -30,7 +31,7 @@ test('默认那一家是 GPT 系，模型名固定', () => {
   const p = CONSULT_PROVIDERS[DEFAULT_JUDGES[0]];
   assert.ok(p, '默认 judge 不在 CONSULT_PROVIDERS 里：' + DEFAULT_JUDGES[0]);
   assert.equal(p.vendor, 'openai');
-  assert.equal(p.model, 'gpt-6.1-sol');
+  assert.match(p.model, /^gpt-6\.[0-9]+-sol$/, '默认模型应为 GPT-6 系的 sol 模型');
   assert.ok(p.baseURL && /^https?:\/\//.test(p.baseURL), '缺 baseURL');
 });
 

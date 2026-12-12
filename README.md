@@ -62,7 +62,7 @@ New-Item -ItemType Junction -Path node_modules\dsh-tandem -Target "D:\dsh\config
 ```json
 {
   "codexCommand": "codex",
-  "model": "gpt-6.1-sol",
+  "model": "gpt-6.2-sol",
   "maxParallel": 3,
   "workRoots": ["D:/dsh/work"],
   "taskTimeoutMs": 300000,
@@ -249,7 +249,7 @@ v0.7 及以前，一次 `tandem_consult` 就是「问一条链路里的一位」
 
 ```text
 DEFAULT_JUDGES = ['portdan']            # v0.9.0
-       portdan      → gpt-6.1-sol       vendor: openai
+       portdan      → gpt-6.2-sol       vendor: openai   （第 2 次尝试回落 gpt-6.1-sol）
        quna-sonnet  → claude-sonnet-5-5 vendor: anthropic   （按需显式加入）
 ```
 
@@ -405,7 +405,7 @@ DEFAULT_JUDGES = ['portdan']            # v0.9.0
 
 ### 默认只问一家 GPT（v0.9.0 改），双跑是按需
 
-- 不传 `judges` → 走 `DEFAULT_JUDGES = ['portdan']`，也就是 gpt-6.1-sol 一家；链路也只有这一家（问 2 次），不会滑到别的后端。
+- 不传 `judges` → 走 `DEFAULT_JUDGES = ['portdan']`，也就是 portdan 一家；链路也只有这一家（内部试 2 次：先 gpt-6.2-sol，失败回落 gpt-6.1-sol），不会滑到别的后端。
 - 想交叉验证，显式传 `judges: ['portdan', 'quna-sonnet']` —— 要求 ≥ 2 家厂商的 `vendorCount` 判据仍然生效，只是不再默认开启。
 - `consultRequireDual` 默认 **false**；设成 `true` 就退回旧行为（`judges` 少于两家直接拒绝）。
 - 要钉死某一家，继续用 `provider` 参数。
@@ -435,7 +435,7 @@ DEFAULT_JUDGES = ['portdan']            # v0.9.0
 
 ## 会审后端链路：默认只问 portdan（v0.9.6）
 
-**一句话**：默认链路只有一家 —— `portdan`（gpt-6.1-sol），问 2 次；要它失败后再补一条备用，得同时传 `failover:true`（那时才追加 `aisz` 1 次）。
+**一句话**：默认链路只有一家 —— `portdan`（先 gpt-6.2-sol，失败回落 gpt-6.1-sol），共试 2 次；要它两次都失败后再补一条备用，得同时传 `failover:true`（那时才追加 `aisz` 1 次）。
 
 | 情形 | 顺序 |
 |---|---|
@@ -496,7 +496,7 @@ DEFAULT_JUDGES = ['portdan']            # v0.9.0
 
 ## 失败自动换后端（v0.6.0）
 
-主上游两次都失败时，自动换另一条上游再问一次 —— **但这条机制现在默认关着**（v0.9.6）。传 `failover:true` 才是：`portdan`（gpt-6.1-sol）问 2 次 → `aisz`（gpt-6.1-terra）问 1 次。
+主上游把自己的模型链试完（gpt-6.2-sol → gpt-6.1-sol）仍失败时，自动换另一条上游再问一次 —— **但这条机制现在默认关着**（v0.9.6）。传 `failover:true` 才是：`portdan`（6.2 → 6.1，各 1 次）→ `aisz`（gpt-6.1-terra）问 1 次。
 
 **什么会切，什么不会**（这条表是刻意的，不是漏配）：
 

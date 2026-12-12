@@ -184,7 +184,11 @@ export function makeTurnProbe({ dir, maxBytes = 512 * 1024, dedupMs = 5 * 60 * 1
 
 const DEFAULTS = {
   codexCommand: 'codex',
-  model: 'gpt-6.1-sol',
+  // ❗2026-12-12：portdan 把 gpt-6.1-sol 的工具调用关了（带 tools 的请求双协议都 400），
+  // 派活走的也是这个模型，所以这里一并换成 6.2，否则 tandem_delegate 全部会挂在同一处。
+  // 这里只换默认值、不加回落链：delegate 的模型是单值，多模型回落只做在会审那条路
+  // （见 lib/consult.js 的 CONSULT_PROVIDERS.portdan.models）。
+  model: 'gpt-6.2-sol',
   maxParallel: 3,
   workRoots: ['D:/dsh/work'],
   taskTimeoutMs: 300000,
@@ -606,8 +610,8 @@ export function apply(ctx, pluginConfig = {}) {
       question: { type: 'string', required: true, description: '要判断的问题本身，需自包含（Codex 看不到本对话）' },
       context: { type: 'string', description: '材料：需求原文、diff 摘要、测试结果、来源摘录' },
       options: { type: 'array', items: { type: 'string' }, description: 'mode=compare 时的候选方案（每条一句话）' },
-      provider: { type: 'string', enum: ['portdan', 'tokenfuture', 'aisz', 'quna-sonnet', 'quna-opus'], description: '可选：指定哪家打头。portdan / tokenfuture 都是 gpt-6.1-sol，aisz 是 gpt-6.1-terra，quna-sonnet 是 claude-sonnet-5-5，quna-opus 是 claude-opus-5-5。不填就用默认链：portdan 问 2 次（2026-12-08 起默认只走 portdan，tokenfuture 已从默认链摘除）。填了 = 这家打头、先问 2 次；要它失败后再补一条备用，得同时传 failover:true（那时 portdan 会补 aisz，其它家补 portdan）。注意 provider 只决定谁打头，不构成「只问这一家」的边界 —— provider 填 portdan 再传 failover:true，与不填 provider 再传 failover:true，最终请求集合完全一样。' },
-      judges: { type: 'array', items: { type: 'string' }, description: '可选：并行会审的 judge 列表。默认不传 = 只问一家 ["portdan"]（GPT-6.1-sol，走默认链、默认不换后端）；传两家以上才真的并行（每位独立回答、互不拖累），用来做交叉验证 —— 那是按需，不是默认。顶层 ok = 至少一条成功；失败的列在 failed 里，不能当成「没意见」。若 judge 之间结论方向相反会列进 conflicts，此时不签发 reviewId。注意 quna-sonnet 与 quna-opus 同属一家厂商，同时选两个不构成跨厂商独立意见（返回里 vendors 会显示实际厂商数）。传 [] 或只传一个则退化为单路。' },
+      provider: { type: 'string', enum: ['portdan', 'tokenfuture', 'aisz', 'quna-sonnet', 'quna-opus'], description: '可选：指定哪家打头。portdan 默认 gpt-6.2-sol（失败回落 gpt-6.1-sol）、tokenfuture 同为 gpt-6.2-sol，aisz 是 gpt-6.1-terra，quna-sonnet 是 claude-sonnet-5-5，quna-opus 是 claude-opus-5-5。不填就用默认链：portdan 问 2 次（2026-12-08 起默认只走 portdan，tokenfuture 已从默认链摘除）。填了 = 这家打头、先问 2 次；要它失败后再补一条备用，得同时传 failover:true（那时 portdan 会补 aisz，其它家补 portdan）。注意 provider 只决定谁打头，不构成「只问这一家」的边界 —— provider 填 portdan 再传 failover:true，与不填 provider 再传 failover:true，最终请求集合完全一样。' },
+      judges: { type: 'array', items: { type: 'string' }, description: '可选：并行会审的 judge 列表。默认不传 = 只问一家 ["portdan"]（GPT-6.x-sol，走默认链、默认不换后端）；传两家以上才真的并行（每位独立回答、互不拖累），用来做交叉验证 —— 那是按需，不是默认。顶层 ok = 至少一条成功；失败的列在 failed 里，不能当成「没意见」。若 judge 之间结论方向相反会列进 conflicts，此时不签发 reviewId。注意 quna-sonnet 与 quna-opus 同属一家厂商，同时选两个不构成跨厂商独立意见（返回里 vendors 会显示实际厂商数）。传 [] 或只传一个则退化为单路。' },
       material: { type: 'array', items: { type: 'string' }, description: '可选：把指定文件的真实内容贴进 prompt（相对 cwd 或绝对路径）。只读、不修改。安全边界：必须在 cwd / workRoots 之内（realpath 后校验，挡符号链接逃逸）、拒绝 .env / .credentials.yaml / *.pem / *.key / id_rsa 等凭据文件、拒绝 .git / node_modules / .ssh 目录、单文件 60KB、总量 200KB 封顶（超了截断并标注）。被拒的文件会列进返回的 materialRejected，不会静默跳过。' },
       dual: { type: 'boolean', description: '可选：同时问遍布两条上游，两份回答都返回，用来对照两家的失败率、速度与判断差异。开了它就忽略 provider。' },
       forceRound: { type: 'boolean', description: '已废弃，传了也不会放宽固定环节闸（design / delivery 各一次）。留这个字段只为不破坏旧调用：它的作用现在只剩「给任务级 consult-budget.json 的那一层加 2 轮余量」。真要追加一次会审，那是政策例外 —— 人工直接编辑 <stateDir>/consult-rework.json。' },
@@ -651,6 +655,7 @@ export function apply(ctx, pluginConfig = {}) {
                 ms: { type: 'integer', required: true },
                 reason: { type: 'string' },
                 timeoutMs: { type: 'integer', required: true },
+                model: { type: 'string', description: '这一次实际用的模型。同一后端的第几次尝试可能换模型（portdan：第 1 次 gpt-6.2-sol，第 2 次回落 gpt-6.1-sol），只看 provider 名分不清是哪一步的错' },
                 started: { type: 'boolean', description: 'false = 这一条没有真的启动 Codex（准备阶段就发现预算不够），不是上游失败' },
               },
             },
@@ -794,7 +799,7 @@ export function apply(ctx, pluginConfig = {}) {
               coverage: { type: 'string', description: '覆盖核对结果的一句话说明（哪些 paths 靠什么方式进了 prompt）' },
             },
           },
-          provider: { type: 'string', description: '这次实际用的上游（attemptsLog 里最后一次的那个）。不填 provider 时是 default = 本插件固定的 portdan（gpt-6.1-sol），不读 Codex 全局配置里的 model' },
+          provider: { type: 'string', description: '这次实际用的上游（attemptsLog 里最后一次的那个）。不填 provider 时是 default = 本插件固定的 portdan（默认 gpt-6.2-sol，失败回落 gpt-6.1-sol），不读 Codex 全局配置里的 model' },
           stoppedBy: { type: 'string', description: '为什么没跑完：值是 budget 表示总预算不足，后续重试或换后端被挡下了' },
           budgetNote: { type: 'string', description: '预算挡下后续尝试时的说明（此时 reason 只代表最后一次真正跑完的尝试）' },
           dual: {
@@ -826,6 +831,7 @@ export function apply(ctx, pluginConfig = {}) {
                       ms: { type: 'integer', required: true },
                       reason: { type: 'string' },
                       timeoutMs: { type: 'integer', required: true },
+                      model: { type: 'string', description: '这一次实际用的模型（同一后端多模型回落时用来分辨是哪一次）' },
                       started: { type: 'boolean', description: 'false = 这一条没有真的启动 Codex（准备阶段就发现预算不够），不是上游失败' },
                     },
                   },

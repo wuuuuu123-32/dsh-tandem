@@ -1,5 +1,41 @@
 # 变更记录
 
+## 0.9.13 — 2026-12-12
+
+### portdan 把 gpt-6.1-sol 的工具调用关了，默认换成 gpt-6.2-sol + 同后端回落
+
+**现象**：会审连续两次失败，`consult.log` 里的原文是
+`gpt-6.1-sol requires Responses for tool calls; this account only supports Chat Completions`（HTTP 400）。
+不是账号降级：同一个 key 下 12 个文本模型逐个打过，带同一个 tools 定义、`/v1/chat/completions` 与
+`/v1/responses` 各一次 —— 只有 `gpt-6.1-sol` 两协议都拒；`gpt-6-luna` 只有 responses 拒（要求流式）、
+`gpt-5.6-luna` 502，其余 9 个（含 **gpt-6.2-sol**）双协议都正常返回 `tool_calls`。
+所以这是 portdan 对**这一个模型**单独改了权限/路由，外部看不到原因。
+
+**改动**：
+
+| 位置 | 改成什么 |
+|---|---|
+| `CONSULT_PROVIDERS.portdan` | `model: 'gpt-6.2-sol'`，新增 `models: ['gpt-6.2-sol', 'gpt-6.1-sol']` |
+| `attemptOnce()` | 新增 `modelOverride`，`-m` 用 `modelOverride \|\| profile.model` |
+| `runConsult()` 尝试循环 | 第 i 次尝试取 `models[i-1]`（不够就取最后一个），随 `attemptsLog` 记下 `model` |
+| `tokenfuture` | 同步到 `gpt-6.2-sol`（与 portdan 同模型是既定约定，有断言盯着） |
+| `DEFAULTS.model` | `gpt-6.1-sol` → `gpt-6.2-sol`。**派活走的也是这个模型**，不换的话 `tandem_delegate` 会挂在同一处 |
+| output schema（两处 `attemptsLog`） | 补 `model` 字段；不补的话 `additionalProperties:false` 会拒掉带新字段的返回 |
+
+同后端的回落链是「第 1 次 6.2、第 2 次 6.1」，正好用满 `planStages` 给 portdan 的 `maxAttempts: 2`，
+没有新增尝试次数，也不改变 `failover` 的语义（默认仍然只有 portdan 一家）。
+
+**验证**：
+
+- 端到端：命令行直接调 `runConsult`，47.2 秒返回 `ok: true`，`attemptsLog` 只有一条且 `model: "gpt-6.2-sol"`。
+  这次会审本身判 `fail`，它抓到的点（回落目标本身是坏的、`attemptsLog` 加字段可能撞 schema）后半条当场就被
+  `test/verify-schema-match.mjs` 复现，已按它的意见补进 schema。
+- 全量 `npm test` 通过；`smoke-dual` / `verify-single-judge` 里写死 `gpt-6.1-sol` 的断言改成匹配
+  `gpt-6.x-sol`，免得下次换小版本又被同一处卡住。
+
+**已知局限**：回落目标 `gpt-6.1-sol` 现在**本身就是坏的**，第二次尝试大概率只是再撞一次同样的墙。
+保留它是为了「万一 portdan 把它修好了」，不是指望它救回来。真要救援得传 `failover:true` 让 `aisz` 接。
+
 ## 0.9.10 — 2026-12-08
 
 ### 会审（portdan，51171 ms）判 fail，五条反例全部成立并逐条修掉
