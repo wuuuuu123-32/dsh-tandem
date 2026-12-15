@@ -1,0 +1,11 @@
+{
+  "name": "tandem-codex",
+  "displayName": "双 Agent 协作（主 Agent + 本地 Codex）",
+  "version": "1.0.0",
+  "description": "移植自 dsh-tandem：把本地 Codex(GPT) 的 5 个协作工具（tandem_status / tandem_delegate / tandem_consult / tandem_check / tandem_reject）以 MCP 形式接入 Antigravity，实现跨模型独立方案盲审、并行派活与冻结判据机械验收闭环。",
+  "suggestedPrompts": [
+    "调用 tandem_status 检查本地 Codex 协作环境是否就绪",
+    "用 tandem_consult 让 Codex 盲审一下这个架构方案",
+    "把这几个独立子任务用 tandem_delegate 派给 Codex 并行执行并验收"
+  ]
+}
